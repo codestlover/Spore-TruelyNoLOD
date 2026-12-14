@@ -1,6 +1,7 @@
 
 #include <Windows.h>
 #include <d3dcompiler.h>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -45,6 +46,106 @@ bool Write(const wchar_t* path, const void* bytes, DWORD size) {
     bool result = WriteFile(f, bytes, size, &written, nullptr) && written == size;
     CloseHandle(f);
     return result;
+}
+
+bool EvalConstComponent(const bool defined[256], const float defs[256][4], DWORD token, float& value) {
+    const DWORD regType = ((token >> 28) & 0x7u) | (((token >> 11) & 0x3u) << 3);
+    if (regType != 2u || (token & 0x2000u) != 0u)
+        return false;
+    const DWORD regNum = token & 0x7FFu;
+    if (regNum >= 256u || !defined[regNum])
+        return false;
+    float v = defs[regNum][(token >> 16) & 0x3u];
+    switch ((token >> 24) & 0xFu) {
+    case 0u:
+        break;
+    case 1u:
+        v = -v;
+        break;
+    case 11u:
+        v = std::fabs(v);
+        break;
+    case 12u:
+        v = -std::fabs(v);
+        break;
+    default:
+        return false;
+    }
+    value = v;
+    return true;
+}
+
+bool VerifyBreakInstructions(const void* data, DWORD size) {
+    if (!data || size < 4u || (size % 4u) != 0u)
+        return false;
+    const DWORD* words = static_cast<const DWORD*>(data);
+    const DWORD count = size / 4u;
+    if ((words[0] & 0xFFFF0000u) != 0xFFFF0000u)
+        return false;
+    bool defined[256]{};
+    float defs[256][4]{};
+    for (DWORD i = 1u; i < count;) {
+        const DWORD tok = words[i];
+        const DWORD op = tok & 0xFFFFu;
+        if (op == 0xFFFFu)
+            break;
+        if (op == 0xFFFEu) {
+            const DWORD commentLen = (tok >> 16) & 0x7FFFu;
+            if (commentLen + 1u > count - i)
+                return false;
+            i += 1u + commentLen;
+            continue;
+        }
+        const DWORD cnt = (tok >> 24) & 0xFu;
+        if (cnt + 1u > count - i)
+            return false;
+        if (op == 0x51u && cnt == 5u) {
+            const DWORD dst = words[i + 1u];
+            const DWORD regType = ((dst >> 28) & 0x7u) | (((dst >> 11) & 0x3u) << 3);
+            const DWORD regNum = dst & 0x7FFu;
+            if (regType == 2u && regNum < 256u) {
+                memcpy(defs[regNum], words + i + 2u, 16);
+                defined[regNum] = true;
+            }
+        } else if (op == 0x2Du && cnt == 2u) {
+            const DWORD cmp = (tok >> 16) & 0x7u;
+            const DWORD s0 = words[i + 1u];
+            const DWORD s1 = words[i + 2u];
+            if ((cmp == 1u || cmp == 4u || cmp == 5u) && s0 == s1)
+                return false;
+            float v0 = 0.0f;
+            float v1 = 0.0f;
+            if (EvalConstComponent(defined, defs, s0, v0) && EvalConstComponent(defined, defs, s1, v1)) {
+                bool taken = true;
+                switch (cmp) {
+                case 1u:
+                    taken = v0 > v1;
+                    break;
+                case 2u:
+                    taken = v0 == v1;
+                    break;
+                case 3u:
+                    taken = v0 >= v1;
+                    break;
+                case 4u:
+                    taken = v0 < v1;
+                    break;
+                case 5u:
+                    taken = v0 != v1;
+                    break;
+                case 6u:
+                    taken = v0 <= v1;
+                    break;
+                default:
+                    break;
+                }
+                if (!taken)
+                    return false;
+            }
+        }
+        i += 1u + cnt;
+    }
+    return true;
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -97,6 +198,11 @@ int wmain(int argc, wchar_t** argv) {
             return 6;
         }
         sizes[i] = unsigned(code->GetBufferSize());
+        if (!strcmp(s.profile, "ps_3_0") && !VerifyBreakInstructions(code->GetBufferPointer(), sizes[i])) {
+            code->Release();
+            fclose(header);
+            return 9;
+        }
         swprintf_s(path, L"%s/%hs.bin", argv[2], s.name);
         if (!Write(path, code->GetBufferPointer(), sizes[i])) {
             code->Release();

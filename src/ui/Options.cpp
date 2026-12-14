@@ -109,32 +109,53 @@ UTFWin::IWindow* Find(UTFWin::IWindow* parent, uint32_t id, unsigned depth = 0) 
         return nullptr;
     if (parent->GetControlID() == id)
         return parent;
-    for (auto it = parent->GetChildrenBegin(); it != parent->GetChildrenEnd(); ++it)
+    auto end = parent->GetChildrenEnd();
+    for (auto it = parent->GetChildrenBegin(); it != end; ++it)
         if (auto* found = Find(Child(it), id, depth + 1))
             return found;
     return nullptr;
 }
 
+UTFWin::IWindow* FindVisible(UTFWin::IWindow* parent, uint32_t id, unsigned depth = 0) {
+    if (!parent || depth > 24)
+        return nullptr;
+    if (depth > 0 && !(parent->GetFlags() & UTFWin::kWinFlagVisible))
+        return nullptr;
+    if (parent->GetControlID() == id)
+        return parent;
+    auto end = parent->GetChildrenEnd();
+    for (auto it = parent->GetChildrenBegin(); it != end; ++it)
+        if (auto* found = FindVisible(Child(it), id, depth + 1))
+            return found;
+    return nullptr;
+}
+
 UTFWin::IWindow* Direct(UTFWin::IWindow* parent, uint32_t id) {
-    for (auto it = parent->GetChildrenBegin(); it != parent->GetChildrenEnd(); ++it)
+    auto end = parent->GetChildrenEnd();
+    for (auto it = parent->GetChildrenBegin(); it != end; ++it)
         if (Child(it)->GetControlID() == id)
             return Child(it);
     return nullptr;
 }
 
 UTFWin::IButton* RadioIn(UTFWin::IWindow* row, uint32_t command) {
-    for (auto it = row->GetChildrenBegin(); it != row->GetChildrenEnd(); ++it) {
-        auto* button = object_cast<UTFWin::IButton>(Child(it));
-        if (button && button->GetButtonType() == UTFWin::ButtonTypes::Radio && Child(it)->GetCommandID() == command)
+    auto end = row->GetChildrenEnd();
+    for (auto it = row->GetChildrenBegin(); it != end; ++it) {
+        auto* child = Child(it);
+        auto* button = object_cast<UTFWin::IButton>(child);
+        if (button && button->GetButtonType() == UTFWin::ButtonTypes::Radio && child->GetCommandID() == command)
             return button;
     }
     return nullptr;
 }
 
 UTFWin::IWindow* LabelIn(UTFWin::IWindow* row) {
-    for (auto it = row->GetChildrenBegin(); it != row->GetChildrenEnd(); ++it)
-        if (!object_cast<UTFWin::IButton>(Child(it)) && Child(it)->GetCaption() && *Child(it)->GetCaption())
-            return Child(it);
+    auto end = row->GetChildrenEnd();
+    for (auto it = row->GetChildrenBegin(); it != end; ++it) {
+        auto* child = Child(it);
+        if (!object_cast<UTFWin::IButton>(child) && child->GetCaption() && *child->GetCaption())
+            return child;
+    }
     return nullptr;
 }
 
@@ -251,7 +272,8 @@ public:
             return false;
         UTFWin::IWindow* rows[16];
         unsigned count = 0;
-        for (auto it = parent->GetChildrenBegin(); it != parent->GetChildrenEnd() && count < 16; ++it)
+        auto end = parent->GetChildrenEnd();
+        for (auto it = parent->GetChildrenBegin(); it != end && count < 16; ++it)
             if (RadioIn(Child(it), OffCommand))
                 rows[count++] = Child(it);
         for (unsigned i = 1; i < count; ++i)
@@ -274,7 +296,8 @@ public:
         for (unsigned i = 0; i < count; ++i) {
             const auto& a = rows[i]->GetArea();
             rows[i]->SetArea(Math::Rectangle(a.x1, top + RowPitch * i, a.x2, top + RowPitch * (i + 1)));
-            for (auto it = rows[i]->GetChildrenBegin(); it != rows[i]->GetChildrenEnd(); ++it)
+            auto rowEnd = rows[i]->GetChildrenEnd();
+            for (auto it = rows[i]->GetChildrenBegin(); it != rowEnd; ++it)
                 Shift(Child(it), -1);
         }
 
@@ -351,13 +374,28 @@ public:
         off = on = medium = nullptr;
     }
 
+    void Reset() {
+        Forget();
+        failed = nullptr;
+    }
+
     void Pump(UTFWin::IWindow* strip) {
         auto* last = strip ? Find(strip, LastRowID) : nullptr;
         if (!last || !last->GetParent()) {
             Forget();
             return;
         }
-        if ((row && Direct(last->GetParent(), RowID) == row) || strip == failed)
+        if (auto* existing = Direct(last->GetParent(), RowID)) {
+            if (existing != row) {
+                row = existing;
+                off = RadioIn(existing, OffCommand);
+                on = RadioIn(existing, OnCommand);
+                medium = nullptr;
+                Show();
+            }
+            return;
+        }
+        if (strip == failed)
             return;
         Forget();
         if (!Build(last)) {
@@ -375,9 +413,11 @@ Row reflectionsRow;
 class Listener final : public App::IUnmanagedMessageListener {
     bool HandleMessage(uint32_t, void*) override {
         auto* manager = reinterpret_cast<WindowManagerFn>(At(WindowManagerAddress))();
-        auto* strip = manager ? Find(manager->GetMainWindow(), StripID) : nullptr;
-        if (!strip)
+        auto* strip = manager ? FindVisible(manager->GetMainWindow(), StripID) : nullptr;
+        if (!strip) {
+            reflectionsRow.Reset();
             return false;
+        }
         reflectionsRow.Pump(strip);
         return false;
     }

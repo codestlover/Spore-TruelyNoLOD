@@ -5,6 +5,7 @@
 #include <detours.h>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include "core/GameCode.hpp"
@@ -62,28 +63,39 @@ struct WaterShader {
 using MirrorPassFn = void(__thiscall*)(void*, void**, void*, int);
 using TerrainWaterFn = void(__thiscall*)(void*, void*, int);
 using SeabedFn = void(__thiscall*)(void*, void*, void*);
+using QuadDrawFn = int(__thiscall*)(void*, void*, void*, int);
 using SubRenderFn = void(__thiscall*)(void*, void*, int, int, void**, bool, int);
 using DrawFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 using PrimitiveFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 using ResetFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 
 constexpr D3DFORMAT DepthTextureFormat = D3DFORMAT(MAKEFOURCC('I', 'N', 'T', 'Z'));
-constexpr uint32_t ReflectionPassAddress = 0xfa5c70, TerrainWaterAddress = 0xf97fc0, SeabedAddress = 0xf984d0;
+constexpr uint32_t ReflectionPassAddress = 0xfa5c70, TerrainWaterAddress = 0xf97fc0, SeabedAddress = 0xf984d0,
+                   QuadDrawLandAddress = 0x00fb66a0, QuadDrawDecalsAddress = 0x00fb3010,
+                   TerrainMaterialCacheId = 0x015b1538, TerrainMaterialCacheFace = 0x015b153c;
 constexpr unsigned char ReflectionPassBytes[16] = {0x51, 0x53, 0x55, 0x56, 0x57, 0x8b, 0x3d, 0x18,
                                                    0xd9, 0x5f, 0x01, 0x8b, 0xf1, 0x68, 0x50, 0x4e};
 constexpr unsigned char TerrainWaterBytes[16] = {0x83, 0xec, 0x18, 0xf6, 0x05, 0xa0, 0xa5, 0x6c,
                                                  0x01, 0x01, 0x56, 0x57, 0x8b, 0x3d, 0x18, 0xd9};
 constexpr unsigned char SeabedBytes[16] = {0x53, 0x55, 0x56, 0x57, 0x8b, 0xf1, 0x8b, 0x0d,
                                            0x18, 0xd9, 0x5f, 0x01, 0x68, 0x21, 0xc3, 0xad};
+constexpr unsigned char QuadDrawLandBytes[16] = {0x81, 0xec, 0x80, 0x00, 0x00, 0x00, 0x56, 0x8b,
+                                                 0xf1, 0x80, 0xbe, 0x90, 0x00, 0x00, 0x00, 0x00};
+constexpr unsigned char QuadDrawDecalsBytes[16] = {0x8b, 0x44, 0x24, 0x04, 0x81, 0xec, 0x9c, 0x00,
+                                                   0x00, 0x00, 0x53, 0x55, 0x50, 0x8b, 0xe9, 0xe8};
 constexpr uint32_t ViewerConstruct = 0x7c4040, ViewerInitialize = 0x7c4ea0, ViewerCopy = 0x7c5160,
                    ViewerSetViewport = 0x7c4b30, ViewerSetWindow = 0x7c4bd0, ViewerSetTransform = 0x7c4d10,
                    ViewerClear = 0x7c3d20, FrustumFromMatrix = 0x6ffe90, FrustumTestBox = 0x7001b0,
                    RenderManagerGlobal = 0x15fd8c0, ShaderTable = 0x16198a0, DeviceGlobal = 0x16f89d0;
 constexpr size_t TerrainFrustum = 0x92c, TerrainFrustumSize = 0xf0, TerrainState = 0x4f8, TerrainStateSize = 0x260,
                  TerrainWaterLevel = 0x524, TerrainSphereRadius = 0x538, TerrainChunks = 0x190, ChunkSize = 16,
-                 QuadBox = 0x70, QuadBoxMax = 0x7c, QuadWaterIndices = 0x9c, ViewerCamera = 0x170,
+                 QuadGridN = 0x18, QuadUv = 0x20, QuadCenterDir = 0x34, QuadIsLowDetail = 0x6c, QuadBox = 0x70,
+                 QuadBoxMax = 0x7c, QuadMinRadius = 0x88, QuadMaxRadius = 0x8c, QuadWaterIndices = 0x9c,
+                 QuadMaskData = 0x170, QuadMaskWords = 0x174, QuadMaskRowWords = 0x178, ViewerCamera = 0x170,
                  ViewerBackground = 0x140, CameraRasters = 0x40, CameraDepth = 0x50, CameraWindow = 0x5c,
                  CameraViewport = 0x78, FrustumFromViewer = 0xc0;
+constexpr int MaxFilteredGridN = 253;
+constexpr float SkirtMargin = 16.0f;
 constexpr int SceneLayers[] = {0x0a, 0x0c, 0x0d, 0x0e, 0x12, 0x14, 0x15};
 constexpr int TerrainLayer = 8, TerrainFlags = 0x02000000;
 constexpr int PlanetWorldLayer = 0x0d;
@@ -93,11 +105,33 @@ constexpr size_t WorldAsLayer = 0x13c, SpaceContext = 0x10;
 constexpr size_t ModelLayerHorizon = 0x2b0;
 constexpr int ModelPassFlags = 0x7b00;
 constexpr unsigned MaxModelLayers = 8;
-constexpr unsigned MaxWidth = 1024;
-constexpr float WindowScale = 1.2f, SkyFloor = 0.06f, ObjectFloor = 0.55f, RippleAmount = 0.12f;
+constexpr unsigned MaxWidth = 1280;
+constexpr float WindowScale = 1.2f, RippleAmount = 0.12f;
+// Minimum sky reflectance looking straight down: keeps subtle sky sheen without washing out the water.
+constexpr float SkyFloor = 0.045f;
+// Preserve vivid contrast against the saturated refraction and atmosphere in planet views.
+constexpr float SceneReflectance = 0.75f;
 constexpr float MaxAltitude = 1.2f, FadeAltitude = 0.8f;
 constexpr unsigned long long IdleFrames = 30;
 constexpr unsigned MaxShaders = 8, ParameterRegister = 28, ClipRegister = 50, ClipRegisters = 10;
+constexpr D3DSAMPLERSTATETYPE SamplerStates[6] = {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
+                                                  D3DSAMP_ADDRESSU,  D3DSAMP_ADDRESSV,  D3DSAMP_SRGBTEXTURE};
+constexpr DWORD ColorSamplerValues[6] = {D3DTEXF_LINEAR,    D3DTEXF_LINEAR,    D3DTEXF_NONE,
+                                         D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, 0};
+constexpr DWORD DepthSamplerValues[6] = {D3DTEXF_POINT,     D3DTEXF_POINT,     D3DTEXF_NONE,
+                                         D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, 0};
+
+struct WaterPassState {
+    bool bound = false;
+    IDirect3DPixelShader9* savedShader = nullptr;
+    IDirect3DPixelShader9* reflectedShader = nullptr;
+    IDirect3DBaseTexture9* oldColor = nullptr;
+    IDirect3DBaseTexture9* oldDepth = nullptr;
+    DWORD colorStates[6]{};
+    DWORD depthStates[6]{};
+    float oldParameters[4]{};
+    float oldClip[4 * ClipRegisters]{};
+};
 
 uintptr_t base;
 IDirect3DDevice9* device;
@@ -105,6 +139,7 @@ void** deviceVtable;
 bool installed, failed, shuttingDown, capturing, ready, prepared;
 unsigned waterDepth, shaderCount;
 WaterShader shaders[MaxShaders]{};
+WaterPassState waterPass{};
 unsigned long long frame, lastWaterFrame, captureDraws;
 void* lastTerrain;
 float strength;
@@ -114,16 +149,23 @@ char* viewer;
 IDirect3DTexture9* colorTexture;
 IDirect3DTexture9* depthTexture;
 IDirect3DSurface9* depthSurface;
+IDirect3DIndexBuffer9* coastIndices;
+unsigned coastIndexCapacity;
 Raster colorRaster{}, depthRaster{};
 
 PlanarMath::Mirror mirror{};
-float mirrorClip[16]{}, mirrorInverse[16]{}, seenView[16]{}, seenProjection[16]{}, clipPlane[4]{}, depthParameters[4]{};
-bool clipValid, mirrorFrozen, terrainPass, clipForTerrain;
+float mirrorClip[16]{}, mirrorInverse[16]{}, seenView[16]{}, seenProjection[16]{}, seenVpInverse[16]{},
+    seenWorldPlane[4]{}, clipPlane[4]{}, depthParameters[4]{};
+float mirrorRadius;
+char* activeQuad;
+bool clipValid, vpInverseValid, mirrorFrozen, terrainPass, activeLandDraw;
 DWORD savedClipEnable;
 
 MirrorPassFn originalPass;
 TerrainWaterFn originalWater;
 SeabedFn originalSeabed;
+QuadDrawFn originalQuadDrawLand;
+QuadDrawFn originalQuadDrawDecals;
 DrawFn originalDraw;
 PrimitiveFn originalPrimitive;
 ResetFn originalReset;
@@ -251,12 +293,16 @@ void ReleaseTargets() {
             *reinterpret_cast<Raster**>(camera + CameraDepth) = nullptr;
         }
     }
+    if (coastIndices)
+        coastIndices->Release();
     if (depthSurface)
         depthSurface->Release();
     if (depthTexture)
         depthTexture->Release();
     if (colorTexture)
         colorTexture->Release();
+    coastIndices = nullptr;
+    coastIndexCapacity = 0;
     depthSurface = nullptr;
     depthTexture = nullptr;
     colorTexture = nullptr;
@@ -322,6 +368,11 @@ bool WaterInView(char* terrain, char* mainViewer) {
     return false;
 }
 
+void ResetTerrainMaterialCache() {
+    Global<int>(TerrainMaterialCacheId) = -1;
+    Global<int>(TerrainMaterialCacheFace) = -1;
+}
+
 void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* stats) {
     ready = false;
     ++frame;
@@ -378,7 +429,11 @@ void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* sta
     reinterpret_cast<bool(__thiscall*)(void*, int)>(At(ViewerClear))(viewer, 7);
 
     device->GetRenderState(D3DRS_CLIPPLANEENABLE, &savedClipEnable);
+    mirrorRadius = radius;
+    activeQuad = nullptr;
+    activeLandDraw = false;
     clipValid = false;
+    vpInverseValid = false;
     mirrorFrozen = false;
     capturing = true;
     unsigned long long before = captureDraws;
@@ -387,9 +442,11 @@ void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* sta
     void* viewers[4];
     for (unsigned i = 0; i < 4; ++i)
         viewers[i] = mainViewers[i] ? viewer : nullptr;
+    ResetTerrainMaterialCache();
     terrainPass = true;
     draw(manager, stats, TerrainLayer, TerrainLayer, viewers, false, TerrainFlags);
     terrainPass = false;
+    ResetTerrainMaterialCache();
     constexpr unsigned SceneCount = sizeof(SceneLayers) / sizeof(SceneLayers[0]);
     int passFlags[SceneCount]{};
     bool otherLayer[SceneCount]{}, skipLayer[SceneCount]{};
@@ -407,10 +464,9 @@ void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* sta
             ++scene;
         if (scene == SceneCount)
             continue;
-        if (index == PlanetWorldLayer) {
-            bool forwarding = layerObject && *reinterpret_cast<uintptr_t*>(layerObject) ==
-                                                 reinterpret_cast<uintptr_t>(At(PlanetWorldLayerVtable));
-            layerObject = forwarding ? PlanetWorldLayerObject() : nullptr;
+        if (index == PlanetWorldLayer && layerObject &&
+            *reinterpret_cast<uintptr_t*>(layerObject) == reinterpret_cast<uintptr_t>(At(PlanetWorldLayerVtable))) {
+            layerObject = PlanetWorldLayerObject();
             if (!layerObject) {
                 skipLayer[scene] = true;
                 continue;
@@ -440,6 +496,8 @@ void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* sta
     for (unsigned i = 0; i < modelCount; ++i)
         *reinterpret_cast<float*>(modelLayers[i] + ModelLayerHorizon) = horizons[i];
     capturing = false;
+    activeQuad = nullptr;
+    activeLandDraw = false;
     device->SetRenderState(D3DRS_CLIPPLANEENABLE, savedClipEnable);
     memcpy(terrain + TerrainFrustum, savedFrustum, TerrainFrustumSize);
     memcpy(terrain + TerrainState, savedState, TerrainStateSize);
@@ -459,12 +517,85 @@ void __fastcall ReflectionPass(void* terrain, void*, void** viewers, void* stats
     RenderMirror(static_cast<char*>(terrain), static_cast<char*>(viewers[0]), viewers, stats);
 }
 
+void BeginWaterPass(IDirect3DDevice9* self, const WaterShader& water) {
+    waterPass.oldColor = nullptr;
+    waterPass.oldDepth = nullptr;
+    self->GetTexture(6, &waterPass.oldColor);
+    self->GetTexture(9, &waterPass.oldDepth);
+    for (unsigned i = 0; i < 6; ++i) {
+        self->GetSamplerState(6, SamplerStates[i], &waterPass.colorStates[i]);
+        self->GetSamplerState(9, SamplerStates[i], &waterPass.depthStates[i]);
+    }
+    self->GetPixelShaderConstantF(ParameterRegister, waterPass.oldParameters, 1);
+    self->GetPixelShaderConstantF(ClipRegister, waterPass.oldClip, ClipRegisters);
+    waterPass.savedShader = water.original;
+    waterPass.reflectedShader = water.reflected;
+    for (unsigned i = 0; i < 6; ++i) {
+        self->SetSamplerState(6, SamplerStates[i], ColorSamplerValues[i]);
+        self->SetSamplerState(9, SamplerStates[i], DepthSamplerValues[i]);
+    }
+    self->SetTexture(6, colorTexture);
+    self->SetTexture(9, depthTexture);
+    const float parameters[4] = {strength, SkyFloor, RippleAmount, SceneReflectance};
+    self->SetPixelShaderConstantF(ParameterRegister, parameters, 1);
+    self->SetPixelShaderConstantF(ClipRegister, mirrorClip, 4);
+    self->SetPixelShaderConstantF(ClipRegister + 4, depthParameters, 1);
+    self->SetPixelShaderConstantF(ClipRegister + 6, mirrorInverse, 4);
+    self->SetPixelShader(water.reflected);
+    waterPass.bound = true;
+}
+
+void EndWaterPass(IDirect3DDevice9* self) {
+    if (!waterPass.bound)
+        return;
+    if (self) {
+        IDirect3DPixelShader9* current = nullptr;
+        if (SUCCEEDED(self->GetPixelShader(&current))) {
+            bool restoreShader = current == waterPass.reflectedShader;
+            if (current)
+                current->Release();
+            if (restoreShader)
+                self->SetPixelShader(waterPass.savedShader);
+        } else if (current) {
+            current->Release();
+        }
+        IDirect3DBaseTexture9* boundColor = nullptr;
+        bool restoreColor = true;
+        if (SUCCEEDED(self->GetTexture(6, &boundColor)))
+            restoreColor = boundColor == colorTexture;
+        if (boundColor)
+            boundColor->Release();
+        if (restoreColor)
+            self->SetTexture(6, waterPass.oldColor);
+        IDirect3DBaseTexture9* boundDepth = nullptr;
+        bool restoreDepth = true;
+        if (SUCCEEDED(self->GetTexture(9, &boundDepth)))
+            restoreDepth = boundDepth == depthTexture;
+        if (boundDepth)
+            boundDepth->Release();
+        if (restoreDepth)
+            self->SetTexture(9, waterPass.oldDepth);
+        for (unsigned i = 0; i < 6; ++i) {
+            self->SetSamplerState(6, SamplerStates[i], waterPass.colorStates[i]);
+            self->SetSamplerState(9, SamplerStates[i], waterPass.depthStates[i]);
+        }
+        self->SetPixelShaderConstantF(ParameterRegister, waterPass.oldParameters, 1);
+        self->SetPixelShaderConstantF(ClipRegister, waterPass.oldClip, ClipRegisters);
+    }
+    if (waterPass.oldColor)
+        waterPass.oldColor->Release();
+    if (waterPass.oldDepth)
+        waterPass.oldDepth->Release();
+    waterPass = {};
+}
+
 void __fastcall TerrainWater(void* terrain, void*, void* stats, int flags) {
     if (capturing)
         return;
     ++waterDepth;
     originalWater(terrain, stats, flags);
-    --waterDepth;
+    if (--waterDepth == 0 && waterPass.bound && device)
+        EndWaterPass(device);
 }
 
 void __fastcall Seabed(void* terrain, void*, void* seabedViewer, void* stats) {
@@ -472,85 +603,177 @@ void __fastcall Seabed(void* terrain, void*, void* seabedViewer, void* stats) {
         originalSeabed(terrain, seabedViewer, stats);
 }
 
+bool QuadBoundsValid(const char* quad, float& minR, float& maxR) {
+    minR = *reinterpret_cast<const float*>(quad + QuadMinRadius);
+    maxR = *reinterpret_cast<const float*>(quad + QuadMaxRadius);
+    return std::isfinite(minR) && std::isfinite(maxR) && minR > 1.0f && maxR >= minR;
+}
+
+int __fastcall QuadDrawLand(void* quad, void*, void* quadViewer, void* stats, int flags) {
+    if (!capturing || !terrainPass || shuttingDown)
+        return originalQuadDrawLand(quad, quadViewer, stats, flags);
+    char* prevQuad = activeQuad;
+    bool prevLand = activeLandDraw;
+    activeQuad = static_cast<char*>(quad);
+    activeLandDraw = true;
+    int result = originalQuadDrawLand(quad, quadViewer, stats, flags);
+    activeQuad = prevQuad;
+    activeLandDraw = prevLand;
+    return result;
+}
+
+int __fastcall QuadDrawDecals(void* quad, void*, void* quadViewer, void* stats, int flags) {
+    if (!capturing || !terrainPass || shuttingDown)
+        return originalQuadDrawDecals(quad, quadViewer, stats, flags);
+    char* prevQuad = activeQuad;
+    bool prevLand = activeLandDraw;
+    activeQuad = static_cast<char*>(quad);
+    activeLandDraw = false;
+    int result = originalQuadDrawDecals(quad, quadViewer, stats, flags);
+    activeQuad = prevQuad;
+    activeLandDraw = prevLand;
+    return result;
+}
+
+enum class CoastFilterResult { PassThrough, SkipDraw, DrawFiltered };
+
+bool EnsureCoastIndexBuffer(IDirect3DDevice9* self, unsigned neededIndices) {
+    if (coastIndices && coastIndexCapacity >= neededIndices)
+        return true;
+    if (coastIndices) {
+        coastIndices->Release();
+        coastIndices = nullptr;
+        coastIndexCapacity = 0;
+    }
+    if (FAILED(self->CreateIndexBuffer(neededIndices * sizeof(uint16_t), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                       D3DFMT_INDEX16, D3DPOOL_DEFAULT, &coastIndices, nullptr)) ||
+        !coastIndices) {
+        coastIndices = nullptr;
+        coastIndexCapacity = 0;
+        return false;
+    }
+    coastIndexCapacity = neededIndices;
+    return true;
+}
+
+CoastFilterResult PrepareCoastIndices(IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT minVertex, UINT vertices,
+                                      UINT& outPrimitives) {
+    if (!terrainPass || !activeLandDraw || !activeQuad || type != D3DPT_TRIANGLELIST || minVertex != 0)
+        return CoastFilterResult::PassThrough;
+    const char* q = activeQuad;
+    if (*reinterpret_cast<const unsigned char*>(q + QuadIsLowDetail))
+        return CoastFilterResult::PassThrough;
+    float minR, maxR;
+    if (QuadBoundsValid(q, minR, maxR) && minR >= mirrorRadius + SkirtMargin)
+        return CoastFilterResult::PassThrough;
+    const int gridN = *reinterpret_cast<const int*>(q + QuadGridN);
+    const auto* mask = *reinterpret_cast<const uint32_t* const*>(q + QuadMaskData);
+    const int totalWords = *reinterpret_cast<const int*>(q + QuadMaskWords);
+    const int rowWords = *reinterpret_cast<const int*>(q + QuadMaskRowWords);
+    if (gridN < 1 || gridN > MaxFilteredGridN || !mask || totalWords <= 0 || rowWords <= 0)
+        return CoastFilterResult::PassThrough;
+    const unsigned stride = static_cast<unsigned>(gridN + 3);
+    if (vertices < stride * stride)
+        return CoastFilterResult::PassThrough;
+    const int minRowWords = (gridN >> 5) + 1;
+    const int halfWords = totalWords / 2;
+    if (rowWords < minRowWords || halfWords / rowWords < gridN + 1)
+        return CoastFilterResult::PassThrough;
+    unsigned interiorCells = 0;
+    for (int row = 1; row <= gridN; ++row) {
+        const uint32_t* rowPtr = mask + row * rowWords;
+        for (int col = 1; col <= gridN; ++col) {
+            if ((rowPtr[col >> 5] >> (col & 31)) & 1u)
+                ++interiorCells;
+        }
+    }
+    if (interiorCells == 0)
+        return CoastFilterResult::SkipDraw;
+    const unsigned neededIndices = interiorCells * 6u;
+    const unsigned maxChunkIndices = static_cast<unsigned>(gridN) * static_cast<unsigned>(gridN) * 6u;
+    if (!EnsureCoastIndexBuffer(self, maxChunkIndices))
+        return CoastFilterResult::PassThrough;
+    void* mapped = nullptr;
+    if (FAILED(coastIndices->Lock(0, neededIndices * sizeof(uint16_t), &mapped, D3DLOCK_DISCARD)))
+        return CoastFilterResult::PassThrough;
+    if (!mapped) {
+        coastIndices->Unlock();
+        return CoastFilterResult::PassThrough;
+    }
+    auto* out = static_cast<uint16_t*>(mapped);
+    for (int row = 1; row <= gridN; ++row) {
+        const uint32_t* rowPtr = mask + row * rowWords;
+        const unsigned rowBase = static_cast<unsigned>(row) * stride;
+        for (int col = 1; col <= gridN; ++col) {
+            if (!((rowPtr[col >> 5] >> (col & 31)) & 1u))
+                continue;
+            const unsigned c = rowBase + static_cast<unsigned>(col);
+            out[0] = static_cast<uint16_t>(c + 1);
+            out[1] = static_cast<uint16_t>(c + stride + 1);
+            out[2] = static_cast<uint16_t>(c + stride);
+            out[3] = static_cast<uint16_t>(c + stride);
+            out[4] = static_cast<uint16_t>(c);
+            out[5] = static_cast<uint16_t>(c + 1);
+            out += 6;
+        }
+    }
+    if (FAILED(coastIndices->Unlock()))
+        return CoastFilterResult::PassThrough;
+    outPrimitives = interiorCells * 2u;
+    return CoastFilterResult::DrawFiltered;
+}
+
 void PrepareCaptureDraw(IDirect3DDevice9* self) {
     ++captureDraws;
     float view[16], projection[16];
     if (FAILED(self->GetTransform(D3DTS_VIEW, reinterpret_cast<D3DMATRIX*>(view))) ||
-        FAILED(self->GetTransform(D3DTS_PROJECTION, reinterpret_cast<D3DMATRIX*>(projection))))
+        FAILED(self->GetTransform(D3DTS_PROJECTION, reinterpret_cast<D3DMATRIX*>(projection)))) {
+        self->SetRenderState(D3DRS_CLIPPLANEENABLE, savedClipEnable & ~1u);
         return;
-    if (!clipValid || clipForTerrain != terrainPass || memcmp(view, seenView, sizeof(view)) ||
-        memcmp(projection, seenProjection, sizeof(projection))) {
+    }
+    if (!vpInverseValid || memcmp(view, seenView, sizeof(view)) || memcmp(projection, seenProjection, sizeof(projection))) {
         memcpy(seenView, view, sizeof(view));
         memcpy(seenProjection, projection, sizeof(projection));
         float current[16];
         PlanarMath::Multiply(view, projection, current);
-        if (!mirrorFrozen) {
+        vpInverseValid = PlanarMath::Inverse(current, seenVpInverse);
+        if (!mirrorFrozen && vpInverseValid) {
             memcpy(mirrorClip, current, sizeof(current));
-            PlanarMath::Inverse(mirrorClip, mirrorInverse);
+            memcpy(mirrorInverse, seenVpInverse, sizeof(seenVpInverse));
             depthParameters[0] = projection[10];
             depthParameters[1] = projection[14];
             mirrorFrozen = true;
         }
-        clipForTerrain = terrainPass;
-        clipValid = PlanarMath::ClipPlane(current, terrainPass ? mirror.plane : mirror.clip, clipPlane);
+        clipValid = false;
+    }
+    float worldPlane[4];
+    memcpy(worldPlane, mirror.clip, sizeof(worldPlane));
+    if (terrainPass && activeQuad) {
+        const auto* centerDir = reinterpret_cast<const float*>(activeQuad + QuadCenterDir);
+        const auto* uv = reinterpret_cast<const float*>(activeQuad + QuadUv);
+        float chunkPlane[4];
+        if (PlanarMath::ChunkPlane(centerDir, uv[0], uv[1], uv[2], uv[3], mirrorRadius, chunkPlane))
+            memcpy(worldPlane, chunkPlane, sizeof(worldPlane));
+    }
+    if (vpInverseValid && (!clipValid || memcmp(worldPlane, seenWorldPlane, sizeof(worldPlane)) != 0)) {
+        memcpy(seenWorldPlane, worldPlane, sizeof(worldPlane));
+        clipValid = PlanarMath::ClipPlaneFromInverse(seenVpInverse, worldPlane, clipPlane);
         if (clipValid)
             self->SetClipPlane(0, clipPlane);
     }
     if (clipValid)
         self->SetRenderState(D3DRS_CLIPPLANEENABLE, savedClipEnable | 1);
-}
-
-HRESULT DrawReflectedWater(IDirect3DDevice9* self, const WaterShader& water, D3DPRIMITIVETYPE type, INT baseVertex,
-                           UINT minVertex, UINT vertices, UINT startIndex, UINT primitives) {
-    IDirect3DBaseTexture9* oldColor = nullptr;
-    IDirect3DBaseTexture9* oldDepth = nullptr;
-    const D3DSAMPLERSTATETYPE states[] = {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
-                                          D3DSAMP_ADDRESSU,  D3DSAMP_ADDRESSV,  D3DSAMP_SRGBTEXTURE};
-    DWORD colorStates[6], depthStates[6];
-    float oldParameters[4], oldClip[4 * ClipRegisters];
-    self->GetTexture(6, &oldColor);
-    self->GetTexture(9, &oldDepth);
-    for (unsigned i = 0; i < 6; ++i) {
-        self->GetSamplerState(6, states[i], &colorStates[i]);
-        self->GetSamplerState(9, states[i], &depthStates[i]);
-    }
-    self->GetPixelShaderConstantF(ParameterRegister, oldParameters, 1);
-    self->GetPixelShaderConstantF(ClipRegister, oldClip, ClipRegisters);
-    const DWORD colorValues[6] = {D3DTEXF_LINEAR,    D3DTEXF_LINEAR,    D3DTEXF_NONE,
-                                  D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, 0};
-    const DWORD depthValues[6] = {D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, 0};
-    for (unsigned i = 0; i < 6; ++i) {
-        self->SetSamplerState(6, states[i], colorValues[i]);
-        self->SetSamplerState(9, states[i], depthValues[i]);
-    }
-    self->SetTexture(6, colorTexture);
-    self->SetTexture(9, depthTexture);
-    const float parameters[4] = {strength, SkyFloor, RippleAmount, ObjectFloor};
-    self->SetPixelShaderConstantF(ParameterRegister, parameters, 1);
-    self->SetPixelShaderConstantF(ClipRegister, mirrorClip, 4);
-    self->SetPixelShaderConstantF(ClipRegister + 4, depthParameters, 1);
-    self->SetPixelShaderConstantF(ClipRegister + 6, mirrorInverse, 4);
-    self->SetPixelShader(water.reflected);
-    HRESULT result = originalDraw(self, type, baseVertex, minVertex, vertices, startIndex, primitives);
-    self->SetPixelShader(water.original);
-    self->SetTexture(6, oldColor);
-    self->SetTexture(9, oldDepth);
-    for (unsigned i = 0; i < 6; ++i) {
-        self->SetSamplerState(6, states[i], colorStates[i]);
-        self->SetSamplerState(9, states[i], depthStates[i]);
-    }
-    self->SetPixelShaderConstantF(ParameterRegister, oldParameters, 1);
-    self->SetPixelShaderConstantF(ClipRegister, oldClip, ClipRegisters);
-    if (oldColor)
-        oldColor->Release();
-    if (oldDepth)
-        oldDepth->Release();
-    return result;
+    else
+        self->SetRenderState(D3DRS_CLIPPLANEENABLE, savedClipEnable & ~1u);
 }
 
 HRESULT WINAPI Primitive(IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT first, UINT count) {
-    if (capturing && self == device)
-        PrepareCaptureDraw(self);
+    if (self == device) {
+        if (capturing)
+            PrepareCaptureDraw(self);
+        else if (waterPass.bound)
+            EndWaterPass(self);
+    }
     return originalPrimitive(self, type, first, count);
 }
 
@@ -558,10 +781,35 @@ HRESULT WINAPI Draw(IDirect3DDevice9* self, D3DPRIMITIVETYPE type, INT baseVerte
                     UINT startIndex, UINT primitives) {
     if (self == device) {
         if (capturing) {
+            UINT filteredPrimitives = 0;
+            const CoastFilterResult coast =
+                PrepareCoastIndices(self, type, minVertex, vertices, filteredPrimitives);
+            if (coast == CoastFilterResult::SkipDraw)
+                return D3D_OK;
             PrepareCaptureDraw(self);
+            if (coast == CoastFilterResult::DrawFiltered) {
+                IDirect3DIndexBuffer9* oldIb = nullptr;
+                if (SUCCEEDED(self->GetIndices(&oldIb))) {
+                    if (SUCCEEDED(self->SetIndices(coastIndices))) {
+                        HRESULT hr =
+                            originalDraw(self, type, baseVertex, minVertex, vertices, 0, filteredPrimitives);
+                        self->SetIndices(oldIb);
+                        if (oldIb)
+                            oldIb->Release();
+                        return hr;
+                    }
+                    if (oldIb)
+                        oldIb->Release();
+                }
+            }
         } else if (waterDepth && shaderCount) {
             IDirect3DPixelShader9* bound = nullptr;
             if (SUCCEEDED(self->GetPixelShader(&bound)) && bound) {
+                if (waterPass.bound && bound == waterPass.reflectedShader) {
+                    bound->Release();
+                    lastWaterFrame = frame;
+                    return originalDraw(self, type, baseVertex, minVertex, vertices, startIndex, primitives);
+                }
                 const WaterShader* water = nullptr;
                 for (unsigned i = 0; i < shaderCount; ++i)
                     if (shaders[i].original == bound)
@@ -569,10 +817,26 @@ HRESULT WINAPI Draw(IDirect3DDevice9* self, D3DPRIMITIVETYPE type, INT baseVerte
                 bound->Release();
                 if (water) {
                     lastWaterFrame = frame;
-                    if (ready && !failed && TruelyOptions::Reflections())
-                        return DrawReflectedWater(self, *water, type, baseVertex, minVertex, vertices, startIndex,
-                                                  primitives);
+                    if (ready && !failed && TruelyOptions::Reflections()) {
+                        if (!waterPass.bound) {
+                            BeginWaterPass(self, *water);
+                        } else {
+                            waterPass.savedShader = water->original;
+                            waterPass.reflectedShader = water->reflected;
+                            self->SetPixelShader(water->reflected);
+                        }
+                        return originalDraw(self, type, baseVertex, minVertex, vertices, startIndex, primitives);
+                    }
+                    if (waterPass.bound)
+                        EndWaterPass(self);
+                } else if (waterPass.bound) {
+                    EndWaterPass(self);
                 }
+            } else {
+                if (bound)
+                    bound->Release();
+                if (waterPass.bound)
+                    EndWaterPass(self);
             }
         }
     }
@@ -580,8 +844,22 @@ HRESULT WINAPI Draw(IDirect3DDevice9* self, D3DPRIMITIVETYPE type, INT baseVerte
 }
 
 HRESULT WINAPI Reset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* parameters) {
-    if (self == device)
+    if (self == device) {
+        if (waterPass.bound) {
+            self->SetTexture(6, nullptr);
+            self->SetTexture(9, nullptr);
+            EndWaterPass(nullptr);
+        }
+        if (coastIndices) {
+            IDirect3DIndexBuffer9* boundIb = nullptr;
+            bool unbind = SUCCEEDED(self->GetIndices(&boundIb)) && boundIb == coastIndices;
+            if (boundIb)
+                boundIb->Release();
+            if (unbind)
+                self->SetIndices(nullptr);
+        }
         ReleaseTargets();
+    }
     return originalReset(self, parameters);
 }
 
@@ -641,7 +919,11 @@ bool Install(uintptr_t gameBase) {
     }
     if (!Hook(ReflectionPassAddress, ReflectionPassBytes, originalPass, reinterpret_cast<void*>(&ReflectionPass)) ||
         !Hook(TerrainWaterAddress, TerrainWaterBytes, originalWater, reinterpret_cast<void*>(&TerrainWater)) ||
-        !Hook(SeabedAddress, SeabedBytes, originalSeabed, reinterpret_cast<void*>(&Seabed))) {
+        !Hook(SeabedAddress, SeabedBytes, originalSeabed, reinterpret_cast<void*>(&Seabed)) ||
+        !Hook(QuadDrawLandAddress, QuadDrawLandBytes, originalQuadDrawLand, reinterpret_cast<void*>(&QuadDrawLand)) ||
+        !Hook(QuadDrawDecalsAddress, QuadDrawDecalsBytes, originalQuadDrawDecals,
+              reinterpret_cast<void*>(&QuadDrawDecals))) {
+        Disable();
         return false;
     }
     deviceVtable = *reinterpret_cast<void***>(device);
@@ -673,6 +955,8 @@ void Shutdown() {
         Vtable(deviceVtable + 81, reinterpret_cast<void*>(originalPrimitive));
     if (deviceVtable[16] == reinterpret_cast<void*>(&Reset))
         Vtable(deviceVtable + 16, reinterpret_cast<void*>(originalReset));
+    if (waterPass.bound)
+        EndWaterPass(device);
     ReleaseTargets();
     for (unsigned i = 0; i < shaderCount; ++i) {
         shaders[i].original->Release();

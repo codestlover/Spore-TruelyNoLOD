@@ -110,13 +110,24 @@ middle                      *= middle;
 half finalLightStrength     = NDotLAbs * absAmount + NDotLSat * satAmount + middle * midAmount;
 waterColor                  = waterColor * finalLightStrength;
 half4 specularColor         = texCUBE( Sampler4, viewDirReflected );
-waterColor                  = ApplyWaterReflection( waterColor, Sampler4, (float3x3)viewTransform, normal, eyeDir, bumpNormal, terrainState.innerParms.w + terrainState.sphereParms.x );
+#ifdef TRUELY_WATER_REFLECTION
+float reflStrength = saturate(ReflectionParameters.x);
+float3 waterBody = lerp(waterColor, refractColor.rgb, refractColor.a * 0.5f);
+float4 mirror = ComposeWaterReflection(waterBody, Sampler4, (float3x3)viewTransform, normal, eyeDir, bumpNormal,
+                                       terrainState.innerParms.w + terrainState.sphereParms.x);
+float4 scatterColor = texCUBE(Sampler4, viewDir);
+float3 reflectedFinal = lerp(mirror.rgb, scatterColor.rgb, fogStrength) + scatterColor.rgb * scatterColor.a * sunDrop;
+float3 vanillaFinal = lerp(waterColor, scatterColor.rgb, fogStrength) + scatterColor.rgb * scatterColor.a * sunDrop;
+vanillaFinal = lerp(vanillaFinal, refractColor.rgb, refractColor.a * 0.5f);
+Current.color.rgb = lerp(vanillaFinal, reflectedFinal, reflStrength);
+#else
 specularColor.xyz           = specularColor.rgb * specularColor.a * NDotLSat * specularAmp;
 Current.color.rgb           = waterColor;
 float4 scatterColor         = texCUBE( Sampler4, viewDir );
 Current.color.rgb           = lerp( waterColor.rgb, scatterColor, fogStrength );
 Current.color.rgb           += scatterColor.rgb * scatterColor.a * sunDrop;
 Current.color.rgb			= lerp( Current.color.rgb, refractColor.rgb, refractColor.a * 0.5f );
+#endif
 Current.color.a             = waterAlpha2;
 
 return Current;

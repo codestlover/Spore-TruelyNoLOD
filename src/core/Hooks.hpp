@@ -92,7 +92,7 @@ constexpr uint32_t ShadowCurveCallers[] = {0x780e36, 0x780e58, 0x78104e, 0x78107
 constexpr size_t ShadowCurveCallerCount = sizeof(ShadowCurveCallers) / sizeof(ShadowCurveCallers[0]);
 constexpr uint32_t ShadowStrengthCaller = 0x780e36, ShadowAngleCaller = 0x780e58, ShadowDistanceCaller = 0x781070;
 constexpr uint32_t ShadowZoomCaller = 0x7813e7, ShadowZoomInverseCaller = 0x7813b6;
-constexpr float ShadowZoomMin = 1.5f;
+constexpr float ShadowZoomMin = 2.0f, ShadowAngleScale = 1.75f;
 constexpr uint32_t ShadowEnabled = 0x276abef, ShadowNestedMaps = 0x276abf8;
 constexpr uint32_t ShadowDepthCaller = 0x78104e, ShadowDepthFactor = 0x1633bc4;
 constexpr float ShadowDepthFactorValue = 0.5f;
@@ -104,6 +104,10 @@ constexpr uint32_t ShadowEffectsLayerVtable = 0x140e9bc, ShadowOuterEffects = 0x
 constexpr size_t ShadowCasters = 0x14;
 constexpr uint32_t ShadowUpdateAddress = 0x780c20;
 constexpr const char ShadowUpdateBytes[] = "\x55\x8b\xec\x83\xe4\xf0\x81\xec\xf4\x00\x00\x00\x53\x56\x8b\x35";
+// Offsets from the shadow render layer (IShadowWorld + 8).
+constexpr size_t ShadowLight = 0x164, ShadowFocus = 0x17c, ShadowAngle = 0x1a0, ShadowMove = 0x1a8,
+                 ShadowLead = 0x1d0, ShadowDistanceCount = 0x1e4, ShadowDistancePoints = 0x1e8;
+constexpr uint32_t ShadowParallel = 0x153a2ec;
 constexpr uint32_t ShadowMapSize = 0x276ac00, ShadowBasisMapSize = 0x33cb1dad;
 constexpr int ShadowMapSizeValue = 2048;
 constexpr uint32_t ShadowLayerAddress = 0x15fd8dc, ShadowLayerVtable = 0x140ea20;
@@ -113,6 +117,13 @@ constexpr const char ShadowDisposeBytes[] = "\x83\xec\x0c\x53\x55\x56\x57\x8b\xf
 constexpr uint32_t ShadowCreateAddress = 0x780b60;
 constexpr const char ShadowCreateBytes[] = "\x56\x57\x8b\xf1\xe8\xb7\xd1\xef\xff\x8b\x0d\xe8\xa2\x53\x01\x8b";
 constexpr uint32_t RenderManagerGetAddress = 0x67dd10;
+constexpr uint32_t RenderTargetManagerAddress = 0x15fd8d4;
+constexpr size_t ShadowMapTextures = 0xf4, ShadowMapTargets = 0xfc, ShadowBasisTextures = 0x10c,
+                 ShadowBasisTargets = 0x12c;
+constexpr size_t ShadowMapSlotCount = 2, ShadowBasisSlotCount = 8, ShadowTargetStride = 8;
+constexpr size_t RttPagesBegin = 0x18, RttPagesEnd = 0x1c, RttPageSize = 0x3c, RttPageMaxCount = 4096;
+constexpr size_t RttPageFormat = 0x28, RttPageWidth = 0x2c, RttPageHeight = 0x30, RttPageAllocs = 0x34,
+                 RttPageTexture = 0x38, TextureRefCount = 0x08;
 
 static_assert(sizeof(EffectLevelBytes) == 17 && sizeof(ModelBatchBytes) == 17 && sizeof(TerrainSetupBytes) == 17 &&
                   sizeof(DistGridUpdateBytes) == 17 && sizeof(ModelInstanceBytes) == 17 && sizeof(CurveBytes) == 17 &&

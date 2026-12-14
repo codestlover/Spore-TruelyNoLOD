@@ -11,8 +11,8 @@ A *Spore* mod that turns off the game's level of detail (LOD): models, their mat
 drawn in full detail at any distance instead of switching to simpler versions or disappearing as the camera moves
 away.
 
-Current version: **1.0.2**. Download `TruelyNoLOD-Enchanted.sporemod` from the
-[Truely!NO-LOD:Enchanted 1.0.2](../../releases/tag/enchanted-v1.0.2) release.
+Current version: **1.0.4**. Download `TruelyNoLOD-Enchanted.sporemod` from the
+[Truely!NO-LOD:Enchanted 1.0.4](../../releases/tag/enchanted-v1.0.4) release.
 
 ## What it changes
 
@@ -51,23 +51,28 @@ Spore lowers detail with distance in several separate places. Truely!NO-LOD chan
 - **Shadows.** With the High shadow option, which turns on the game's two nested shadow cascades, the game still
   lowers their detail with distance: close up it narrows the area they cover, so shadows are cut off at its edges;
   far away it drops the detail of the inner cascade and, below a threshold, the outer cascade altogether; and plants
-  and rocks placed by effects cast into the outer cascade only when they are marked for it. Truely!NO-LOD gives both
-  cascades the widest area and the most detail the game uses at any camera distance, makes the shadow map
-  2048x2048 (the basis map keeps the game's size: with any other size the editors' Paint mode shows the creation
-  black), lets every effect cast into both, and keeps the depth the shadow camera covers on the point the camera
-  looks at and as deep as the area is wide, so large objects keep their whole shadows. Larger maps are kept. Medium
-  keeps the game's own shadows, for a lighter load, and Low turns them off as before.
+  and rocks placed by effects cast into the outer cascade only when they are marked for it. Truely!NO-LOD scales the
+  shadow view angle moderately (`1.75x` the game's curve, capped at its orbit maximum), holds the inner cascade at the
+  highest whole zoom (`8`) and full strength at any camera distance, raises both the shadow map and the shadow basis
+  map to 2048x2048 (retiring old shadow pages in `RenderTargetManager` so editor Paint mode and other render targets
+  stay clean), and lets every effect cast into both cascades. Both shadow cameras stay centred on the point you look at
+  as you rotate the view. As you pan, the centre moves in whole shadow map texels for both cascades to reduce shimmer
+  on the land and on models. Larger maps are kept. Medium keeps the game's own shadows, and Low turns them off as
+  before.
 - **Water reflections.** Spore's water only shines with the sky from the planet's atmosphere map, and the reflection
   pass the game has never reaches the water. With *High* in the *Water reflections* row of the graphics options, in
   every language Spore ships in, Truely!NO-LOD:Enchanted draws the terrain, plants, rocks, buildings, creatures,
-  vehicles and effects once more each frame through a camera mirrored in the water, into a picture and a depth map of
-  its own. For each point of the water the shader then follows the real reflected ray from the curved surface of the
-  planet through that depth map until it meets something, so reflections start where an object meets the water and
-  keep their place all over the visible water, however small the planet. Waves sway the picture; where a ray meets
-  nothing the water shows the sky from the atmosphere map. The mirror image comes in before the fog, under the sun's
-  glitter, and gets stronger toward a grazing view. Nothing more is drawn while no water is in view, high above the
-  planet, or on lava and ice planets. *Low* leaves the water to the game. The setting takes effect at once, is on by
-  default and is kept in `%APPDATA%\TruelyNoLOD\settings.ini`.
+  vehicles and effects once more each frame through a camera mirrored in the water (up to 1280 px wide with a `1.2x`
+  camera window), into a picture and a depth map of its own. For each point of the water the shader follows the real
+  reflected ray from the curved surface of the planet through that depth map (up to 96 steps with adaptive stepping in
+  front of distant geometry and widened hit thickness across empty-sky or foreground-to-background depth jumps so tall
+  foliage and airborne objects stay whole) until it meets something, so
+  reflections start where an object meets the water and keep their place all over the visible water, however small the
+  planet. Reflections are composited above the water's cast shadow and second refraction blend, before atmospheric fog.
+  Sky and geometry use separate ripple strengths so the sky shimmers naturally without tearing distant flying craft;
+  sky Fresnel starts at 4.5% straight down and rises toward the horizon, while scene silhouettes stay crisp from 75%. The
+  mod skips this pass when no water is in view, high above the planet, or on lava and ice planets. *Low* leaves the
+  water to the game. The setting takes effect at once, is on by default and is kept in `%APPDATA%\TruelyNoLOD\settings.ini`.
 
 Models are still culled when they are outside the view.
 
@@ -127,6 +132,8 @@ Water builds each of its water shaders a second time with the reflection in it, 
 over through the exported function `SeamlessWater_Link`, so a change to its water can never leave the reflections
 behind, and the two mods load in any order. Both sides check a contract number; with an older Seamless Water the water
 keeps its seamless look without reflections. Water shaders the mod does not know are left alone in the same way.
+When using both mods, update both packages together. Seamless Water supplies its own compiled pixel shaders,
+including the reflection blend and the controls for sun glints and refraction.
 
 ## How it works
 
@@ -156,25 +163,41 @@ The mod is a 32-bit DLL loaded by the ModAPI Launcher. After the game has starte
 - detours the terrain's pass for water reflection and refraction: after the game's own work there, when water is in
   view, it draws layer 8 (the terrain, without its water or seabed), the model worlds of layers 10, 12, 13 and 20,
   the creatures of layers 14 and 21 and the effects of layer 18 through the game's render manager with a camera of
-  its own, mirrored in the tangent plane of the water under the view, with its depth in an INTZ texture, and puts the
-  terrain's camera state back. Layer 13 draws the planet's own model world, with its cities, vehicles, ships and
-  rocks. During that pass the model worlds see no planet horizon and no occluders, which would hide nearly every
-  model from a camera inside the planet; the terrain is clipped at the tangent plane, so the skirts between its
-  chunks, which hang under the water, cannot cover objects in the mirror, and everything else is clipped a little
-  lower, so objects far out on the water keep their hulls;
+  its own (up to 1280 px wide, `1.2x` window scale), mirrored in the tangent plane of the water under the view, with
+  its depth in an INTZ texture, and puts the terrain's camera state back. Layer 13 unwraps the Space-stage planet world
+  forwarding layer to the planet's own model world (cities, vehicles, ships and rocks), and passes through directly
+  when a model world is already registered on layer 13 in other stages. During that pass the model worlds see no planet
+  horizon and no occluders, which would hide nearly every model from a camera inside the planet; the terrain material
+  cache is reset before and after the terrain pass so stale material state never leaks into or out of the mirror,
+  shoreline land chunks are filtered from each chunk's `mAboveBelowMap` into a dynamic 16-bit index buffer that omits
+  both chunk skirts and submerged or holed cells (skipping draws whose interior has no land cells left) while mountain
+  and low-detail chunks keep their original index buffers, each land and decal chunk is clipped by its own local
+  `ChunkPlane` so hills and shorelines stay intact all the way to the horizon without being sliced off, and everything
+  else is clipped a little lower, so objects far out on the water keep their hulls;
 - while the terrain draws its water, a hook on Direct3D's indexed draw swaps the water pixel shader for the version
-  with `src/shaders/WaterReflection.hlsli` in it, binds the mirror picture and depth to samplers 6 and 9 and the mirror
-  camera to constants c50 to c54, and puts the device state back after the draw. The shader walks the reflected ray
-  across the mirror picture at most one and a half texels at a time, jumps ahead to the depth it sees when that is
-  closer, and takes a hit behind a surface only where the ray has just crossed it, so thin parts such as masts stay
-  whole and no ghost copies appear beside objects;
-- raises the shadow map size (not the basis map's) in the application properties and has the shadow world make
-  its maps again, as it does when its settings change; and
-- detours the curve evaluator so that the shadow world's update reads the widest shadow view, the largest cascade
-  zoom and the strength the game has close up at any camera distance, and keeps casters at least as deep as the
-  widest view's half width; makes the shadow world's effects registration flag effects for both cascades alike; and
-  sets the factor that keeps the shadow camera's depth range on the point the camera looks
-  at, which the game leaves at 0.
+  with `src/shaders/WaterReflection.hlsli` in it on the first water chunk, binds the mirror picture and depth to
+  samplers 6 and 9 and the mirror camera to constants c28, c50 to c54 and c56 to c59 once for the whole water pass, reuses
+  that state across subsequent water chunks and puts the device state back when the water pass ends (or before any
+  non-water draw). The shader takes up to 96 steps, scaling its step up to 4 texels across empty space and adaptively up
+  to 2.25 texels in front of distant geometry before slowing to 1.5 texels near contact, widens the hit thickness on
+  empty-sky entry or depth jumps off foreground trunks onto farther foliage, and defers the above-water world-space
+  check until a sample falls inside the hit window. After a hit, it blends four masked colour-and-depth
+  taps so below-water pixels never bleed across silhouettes, filling uncovered areas with the sky. Reflections are
+  composed after the water's cast shadow and second refraction blend and before atmospheric fog, using separate ripple
+  scales for the sky and traced geometry. Sky Fresnel uses a quartic curve starting at 4.5% reflectance straight down,
+  while scene geometry starts at 75% to keep silhouettes crisp in Spore's saturated water; the game's cube-map sun glint
+  is toned down alongside the sky reflection and further masked by geometry coverage. The reflected scene fades into the
+  sky near the edges of the mirror and the end of the ray's range;
+- raises both `ShadowMapSize` and `ShadowBasisMapSize` to 2048 in the application properties, hooks shadow map disposal
+  to retire old `RenderTargetManager` pages so editor paint targets cannot alias onto them, and has the shadow world
+  make its maps again, as it does when its settings change; and
+- detours the curve evaluator so that the shadow world's update scales the shadow view angle by `1.75x` up to the
+  orbit maximum, keeps an integer cascade zoom (whole `zoom = 8`, `>= 2`) and the strength the game has close up at any
+  camera distance, and keeps casters at least as deep as the widest view's half width from the very first frame. During
+  a High quality parallel shadow update, it temporarily removes the forward camera offset and snaps the focus in the
+  light's image plane to whole outer cascade texels (falling back cleanly when the light is nearly vertical at the
+  poles), so both the outer and inner cascades stay aligned to integer texels before the game builds them. It restores
+  the original focus, offset and lead factor after the update.
 
 The addresses and original bytes are in [`src/core/Hooks.hpp`](src/core/Hooks.hpp). The addresses are the game's at
 the base it was built for, 0x400000; where Windows loads the game at another base (ASLR), the mod moves every address
@@ -223,8 +246,9 @@ Releases are checked with tests that are not part of this repository:
 - a Wine test that installs the hooks and the code changes with the real Windows APIs and chains a hook with
   another mod's;
 - two Direct3D 9 tests under Wine and DXVK: one draws a scene on a sphere through the mirror camera and compares every
-  pixel of the water with a ray traced reference, and one draws water with all the compiled water shaders and checks
-  that the reflection reaches them and that at strength 0 the picture is the original one; and
+  pixel of the water with a ray traced reference and checks the Fresnel blend at six viewing angles, and one draws
+  water with all the compiled water shaders and checks that the reflection reaches them and that at strength 0 the
+  picture is the original one; and
 - a relocation check that maps `SporeApp_ModAPIFix.exe` and Steam's `SporeApp.exe` (its code decrypted) at 0x400000
   and at moved bases, with the executable's relocations applied as Windows applies them, and reads every piece of
   code the mod checks, the water reflections' and the options row's included, with the DLL's own reading code.

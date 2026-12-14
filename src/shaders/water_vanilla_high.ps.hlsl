@@ -93,7 +93,12 @@ PixelOut main(PixelIn In) { PixelOut Current = (PixelOut)0;
 half3 pcaNormal = PCADecompressTexture( In.texcoord1.zw, Sampler1, Sampler3, pcaTexture ).xzy * 2 - 1;
 
 pcaNormal.xyz *= In.color1.a;
+#ifdef TRUELY_WATER_REFLECTION
+// Keep cast shadows anchored to the surface as the wave texture scrolls.
+In.texcoord0.xy += pcaNormal.xy * (0.025f * (1 - saturate(ReflectionParameters.x)));
+#else
 In.texcoord0.xy += pcaNormal.xy * 0.025f;
+#endif
 
 float shadow = Shadow(In.texcoord0, 100, 0);
 
@@ -148,7 +153,22 @@ waterColor                  += foamI;
 waterColor                  = waterColor * finalLightStrength;
 waterColor                  += foamI;
 half4 specularColor         = texCUBE( Sampler4, viewDirReflected );
-waterColor                  = ApplyWaterReflection( waterColor, Sampler4, (float3x3)viewTransform, normal, eyeDir, bumpNormal, terrainState.innerParms.w + terrainState.sphereParms.x );
+#ifdef TRUELY_WATER_REFLECTION
+float reflStrength = saturate(ReflectionParameters.x);
+float3 waterBody = lerp(waterColor * shadow, waterColor, 0.85);
+waterBody = lerp(waterBody, refractColor.rgb, refractColor.a * 0.5f);
+float4 mirror = ComposeWaterReflection(waterBody, Sampler4, (float3x3)viewTransform, normal, eyeDir, bumpNormal,
+                                       terrainState.innerParms.w + terrainState.sphereParms.x);
+specularColor.a *= 1 - mirror.a;
+specularColor.xyz = specularColor.rgb * specularColor.a * NDotLSat * specularAmp;
+float3 spec = lerp(specularColor.xyz * shadow, specularColor.xyz, 0.4);
+float4 scatterColor = texCUBE(Sampler4, viewDir);
+float3 reflectedFinal = lerp(mirror.rgb + spec * 0.6, scatterColor.rgb, fogStrength) + scatterColor.rgb * scatterColor.a * sunDrop;
+float3 vanillaFinal = lerp(waterColor + spec, scatterColor.rgb, fogStrength) + scatterColor.rgb * scatterColor.a * sunDrop;
+vanillaFinal = lerp(vanillaFinal * shadow, vanillaFinal, 0.85);
+vanillaFinal = lerp(vanillaFinal, refractColor.rgb, refractColor.a * 0.5f);
+Current.color.rgb = lerp(vanillaFinal, reflectedFinal, reflStrength);
+#else
 specularColor.xyz           = specularColor.rgb * specularColor.a * NDotLSat * specularAmp;
 waterColor                  += lerp( specularColor * shadow, specularColor, 0.4 );
 Current.color.rgb           = waterColor;
@@ -156,6 +176,7 @@ float4 scatterColor         = texCUBE( Sampler4, viewDir );
 Current.color.rgb           = lerp( waterColor.rgb, scatterColor, fogStrength ) + scatterColor.rgb * scatterColor.a * sunDrop;
 Current.color.rgb           = lerp( Current.color.rgb * shadow, Current.color.rgb, 0.85 );
 Current.color.rgb			= lerp( Current.color.rgb, refractColor.rgb, refractColor.a * 0.5f );
+#endif
 Current.color.a             = waterAlpha2;
 
 return Current;

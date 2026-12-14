@@ -39,6 +39,7 @@ using TerrainSetupFn = int(__thiscall*)(void*, int);
 using DistGridUpdateFn = void(__thiscall*)(void*, const float*, const void*);
 using CurveFn = float(__cdecl*)(int, const float*, float);
 using ShadowUpdateFn = void(__thiscall*)(void*);
+using ShadowDisposeFn = void(__thiscall*)(void*);
 SetLodFn setLod;
 EffectLevelFn effectLevel;
 ModelBatchFn modelBatch;
@@ -47,6 +48,7 @@ TerrainSetupFn terrainSetup;
 DistGridUpdateFn distGridUpdate;
 CurveFn curve;
 ShadowUpdateFn shadowUpdate;
+ShadowDisposeFn shadowDispose;
 
 void* At(uint32_t address) {
     return reinterpret_cast<void*>(gameBase + address - 0x400000);
@@ -231,6 +233,9 @@ bool KnownSwap(const uint32_t* key, uint32_t& mesh, uint32_t& group) {
 }
 
 void FullMesh(uint32_t& instance, uint32_t& group) {
+    int level = int(group & 0xff);
+    if (level < 1 || level > 3)
+        return;
     const uint32_t key[2] = {instance, group};
     LockSwaps();
     bool known = KnownSwap(key, instance, group);
@@ -238,7 +243,6 @@ void FullMesh(uint32_t& instance, uint32_t& group) {
     if (known)
         return;
     uint32_t full = 0, fullGroup = 0;
-    int level = 0;
     if (LevelZeroMesh(key[0], key[1], full, fullGroup, level)) {
         instance = full;
         group = fullGroup;
@@ -361,12 +365,84 @@ bool ShadowsHigh(void* props) {
     return getBool(props, ShadowEnabled) && getBool(props, ShadowNestedMaps);
 }
 
-// Only the shadow map grows: the basis map keeps the game's size, since with any other basis size (1024 and 2048
-// tried) the editors' Paint mode shows the creation black.
+// Both the shadow map and the basis map grow on High; ShadowDisposeHook retires old shadow pages in RenderTargetManager
+// so BakeManager and other render targets cannot alias onto them.
 void SetShadowMapSizes(void* props, int map, int basis) {
     auto setInt = reinterpret_cast<void(__thiscall*)(void*, uint32_t, int)>(At(SetIntAddress));
     setInt(props, ShadowMapSize, map);
     setInt(props, ShadowBasisMapSize, basis);
+}
+
+// Matches Graphics::Texture intrusive release (0x76e333..0x76e364): no vtable, refcount at +8, floor 1 for TextureManager GC.
+void ReleaseTexture(char* texture) {
+    auto* refs = reinterpret_cast<volatile long*>(texture + TextureRefCount);
+    for (;;) {
+        long current = _InterlockedExchangeAdd(refs, 0);
+        if (current <= 1)
+            return;
+        if (_InterlockedCompareExchange(refs, current - 1, current) == current)
+            return;
+    }
+}
+
+void CollectShadowPage(int pageIdx, int* pages, unsigned& count) {
+    if (pageIdx < 0)
+        return;
+    for (unsigned i = 0; i < count; ++i)
+        if (pages[i] == pageIdx)
+            return;
+    pages[count++] = pageIdx;
+}
+
+void CollectShadowSlots(const char* shadows, size_t texBase, size_t targetBase, size_t slotCount, int* pages,
+                        unsigned& count) {
+    for (size_t i = 0; i < slotCount; ++i) {
+        if (!*reinterpret_cast<void* const*>(shadows + texBase + i * sizeof(void*)))
+            continue;
+        int pageIdx = *reinterpret_cast<const int*>(shadows + targetBase + i * ShadowTargetStride);
+        CollectShadowPage(pageIdx, pages, count);
+    }
+}
+
+void __fastcall ShadowDisposeHook(char* shadows, void*) {
+    int pages[ShadowMapSlotCount + ShadowBasisSlotCount];
+    unsigned count = 0;
+    if (shadows) {
+        CollectShadowSlots(shadows, ShadowMapTextures, ShadowMapTargets, ShadowMapSlotCount, pages, count);
+        CollectShadowSlots(shadows, ShadowBasisTextures, ShadowBasisTargets, ShadowBasisSlotCount, pages, count);
+    }
+    shadowDispose(shadows);
+    if (!count)
+        return;
+    char* rtm = *static_cast<char**>(At(RenderTargetManagerAddress));
+    if (!rtm)
+        return;
+    char* begin = *reinterpret_cast<char**>(rtm + RttPagesBegin);
+    char* end = *reinterpret_cast<char**>(rtm + RttPagesEnd);
+    if (!begin || end < begin)
+        return;
+    size_t bytes = size_t(end - begin);
+    if (bytes % RttPageSize != 0)
+        return;
+    size_t pageCount = bytes / RttPageSize;
+    if (pageCount > RttPageMaxCount)
+        return;
+    for (unsigned i = 0; i < count; ++i) {
+        size_t idx = size_t(pages[i]);
+        if (idx >= pageCount)
+            continue;
+        char* page = begin + idx * RttPageSize;
+        if (*reinterpret_cast<int*>(page + RttPageAllocs) != 0)
+            continue;
+        *reinterpret_cast<int*>(page + RttPageFormat) = 0;
+        *reinterpret_cast<int*>(page + RttPageWidth) = 0;
+        *reinterpret_cast<int*>(page + RttPageHeight) = 0;
+        auto*& texture = *reinterpret_cast<char**>(page + RttPageTexture);
+        if (texture) {
+            ReleaseTexture(texture);
+            texture = nullptr;
+        }
+    }
 }
 
 void SetEffectsFar(char* layer, bool on) {
@@ -396,7 +472,8 @@ __declspec(noinline) void FollowShadowOption(char* layer) {
         return;
     shadowsHigh = high;
     if (high)
-        SetShadowMapSizes(props, gameMapSize > ShadowMapSizeValue ? gameMapSize : ShadowMapSizeValue, gameBasisSize);
+        SetShadowMapSizes(props, gameMapSize > ShadowMapSizeValue ? gameMapSize : ShadowMapSizeValue,
+                          gameBasisSize > ShadowMapSizeValue ? gameBasisSize : ShadowMapSizeValue);
     else
         SetShadowMapSizes(props, gameMapSize, gameBasisSize);
     SetEffectsFar(layer, high);
@@ -429,9 +506,10 @@ __declspec(noinline) bool RaiseShadowMaps() {
     shadowsHigh = ShadowsHigh(props);
     if (!shadowsHigh)
         return true;
-    if (gameMapSize >= ShadowMapSizeValue)
+    if (gameMapSize >= ShadowMapSizeValue && gameBasisSize >= ShadowMapSizeValue)
         return true;
-    SetShadowMapSizes(props, ShadowMapSizeValue, gameBasisSize);
+    SetShadowMapSizes(props, gameMapSize > ShadowMapSizeValue ? gameMapSize : ShadowMapSizeValue,
+                      gameBasisSize > ShadowMapSizeValue ? gameBasisSize : ShadowMapSizeValue);
     if (shadows && *reinterpret_cast<void**>(shadows + ShadowTargets))
         RemakeShadowMaps(shadows);
     return true;
@@ -451,12 +529,92 @@ __declspec(noinline) void LetEffectsShadowFar() {
             caster[2] &= ~ShadowOuterEffects;
 }
 
+constexpr float Pi = 3.14159265f;
+
+struct ShadowFrame {
+    char* layer;
+    float focus[3], move[3], lead;
+    bool parallel, adjusted;
+};
+
+ShadowFrame* activeShadow;
+
+// The game rotates +Y onto the negative light direction (matching 0x69b1c0 / 0x6985b0).
+// Snap along the resulting right and up axes only, leaving the depth along the light intact.
+void SnapShadowFocus(float* focus, const float* light, float texel) {
+    float x = light[0], y = light[1], z = light[2];
+    float lateral = x * x + z * z;
+    if (!(fabsf(lateral + y * y - 1) < 0.001f && texel > 0 && texel < 1e30f))
+        return;
+    float s = sqrtf(lateral);
+    float axes[2][3];
+    if (s < 1e-6f) {
+        axes[0][0] = 1;
+        axes[0][1] = 0;
+        axes[0][2] = 0;
+        axes[1][0] = 0;
+        axes[1][1] = -s;
+        axes[1][2] = -y;
+    } else {
+        float ux = -z / s, uz = x / s, d = -y, t = 1 - d;
+        axes[0][0] = ux * ux * t + d;
+        axes[0][1] = x;
+        axes[0][2] = ux * uz * t;
+        axes[1][0] = ux * uz * t;
+        axes[1][1] = z;
+        axes[1][2] = uz * uz * t + d;
+    }
+    for (const auto& axis : axes) {
+        float u = (focus[0] * axis[0] + focus[1] * axis[1] + focus[2] * axis[2]) / texel;
+        if (!(fabsf(u) < 8388608.0f))
+            continue;
+        float offset = (float(int(u + (u < 0 ? -0.5f : 0.5f))) - u) * texel;
+        for (int i = 0; i < 3; ++i)
+            focus[i] += axis[i] * offset;
+    }
+}
+
+// The distance read follows the game's settings and light update and precedes
+// the camera lead calculation. Both cascades and their shader constants must
+// see the same centre, including when a previous frame left a cached offset.
+void CentreShadowView(ShadowFrame& frame, float distance) {
+    char* layer = frame.layer;
+    float angle = *reinterpret_cast<float*>(layer + ShadowAngle);
+    if (frame.adjusted || !(angle > 0 && angle < 180 && distance > 0 && distance < 1e7f))
+        return;
+    memcpy(frame.focus, layer + ShadowFocus, sizeof(frame.focus));
+    memcpy(frame.move, layer + ShadowMove, sizeof(frame.move));
+    frame.lead = *reinterpret_cast<float*>(layer + ShadowLead);
+    frame.adjusted = true;
+    *reinterpret_cast<float*>(layer + ShadowLead) = 0;
+    memset(layer + ShadowMove, 0, sizeof(frame.move));
+    int size = gameBasisSize > ShadowMapSizeValue ? gameBasisSize : ShadowMapSizeValue;
+    float texel = 2 * distance * tanf(angle * Pi / 360) / size;
+    SnapShadowFocus(reinterpret_cast<float*>(layer + ShadowFocus), reinterpret_cast<const float*>(layer + ShadowLight),
+                    texel);
+}
+
 void __fastcall ShadowUpdateHook(char* layer, void*) {
     if (WaterReflections::Capturing())
         return;
-    if (*reinterpret_cast<void**>(layer) == At(ShadowLayerVtable))
+    bool known = *reinterpret_cast<void**>(layer) == At(ShadowLayerVtable);
+    if (known)
         FollowShadowOption(layer);
+    ShadowFrame frame{layer};
+    auto* previous = activeShadow;
+    if (known && shadowsHigh) {
+        frame.parallel = *static_cast<bool*>(At(ShadowParallel));
+        activeShadow = &frame;
+    } else {
+        activeShadow = nullptr;
+    }
     shadowUpdate(layer);
+    activeShadow = previous;
+    if (frame.adjusted) {
+        memcpy(layer + ShadowFocus, frame.focus, sizeof(frame.focus));
+        memcpy(layer + ShadowMove, frame.move, sizeof(frame.move));
+        *reinterpret_cast<float*>(layer + ShadowLead) = frame.lead;
+    }
 }
 
 void CentreShadowDepth() {
@@ -465,16 +623,20 @@ void CentreShadowDepth() {
         *factor = ShadowDepthFactorValue;
 }
 
-constexpr float Pi = 3.14159265f;
-
 float shadowWidest, shadowDistance;
 
 float CurveMax(int count, const float* points) {
     float most = points[0];
     for (int i = 1; i < count; ++i)
-        if (points[i] > most)
+        if (points[i] > most || !(most == most))
             most = points[i];
     return most;
+}
+
+float WholeZoom(float zoom) {
+    if (!(zoom >= ShadowZoomMin))
+        return ShadowZoomMin;
+    return zoom < 8388608.0f ? float(int(zoom + 0.5f)) : zoom;
 }
 
 float __cdecl CurveHook(int count, const float* points, float input) {
@@ -486,29 +648,47 @@ float __cdecl CurveHook(int count, const float* points, float input) {
         return curve(count, points, input);
     float result;
     if (caller == ShadowAngleCaller) {
-        result = CurveMax(count, points);
+        float nativeAngle = curve(count, points, input);
+        float maxAngle = CurveMax(count, points);
+        result = nativeAngle;
+        if (nativeAngle > 0 && maxAngle > 0) {
+            result = nativeAngle * ShadowAngleScale;
+            if (result > maxAngle)
+                result = maxAngle;
+        }
         shadowWidest = result;
     } else if (caller == ShadowZoomCaller) {
-        result = CurveMax(count, points);
-        if (!(result >= ShadowZoomMin))
-            result = ShadowZoomMin;
+        result = WholeZoom(CurveMax(count, points));
     } else if (caller == ShadowZoomInverseCaller) {
         float least = 0;
         for (int i = 0; i < count; ++i)
             if (points[i] > 0 && (least == 0 || points[i] < least))
                 least = points[i];
-        float zoom = least > 0 && 1 / least >= ShadowZoomMin ? 1 / least : ShadowZoomMin;
-        result = 1 / zoom;
+        float zoom = WholeZoom(least > 0 ? 1.0f / least : ShadowZoomMin);
+        result = 1.0f / zoom;
     } else if (caller == ShadowStrengthCaller) {
         result = curve(count, points, 0.0f);
     } else {
         result = curve(count, points, 1.0f);
         if (caller == ShadowDistanceCaller) {
             shadowDistance = result;
+            if (activeShadow && activeShadow->parallel)
+                CentreShadowView(*activeShadow, result);
         } else if (caller == ShadowDepthCaller) {
-            float half = shadowDistance > 0 && shadowWidest > 0 && shadowWidest < 180
-                             ? tanf(shadowWidest * Pi / 360) * shadowDistance
-                             : 0;
+            float distance = shadowDistance, angle = shadowWidest;
+            if (activeShadow) {
+                int distCount = *reinterpret_cast<const int*>(activeShadow->layer + ShadowDistanceCount);
+                const float* distPoints =
+                    *reinterpret_cast<const float* const*>(activeShadow->layer + ShadowDistancePoints);
+                if (distCount >= 1 && distPoints) {
+                    distance = curve(distCount, distPoints, 1.0f);
+                    shadowDistance = distance;
+                }
+                float a = *reinterpret_cast<const float*>(activeShadow->layer + ShadowAngle);
+                if (a > 0 && a < 180)
+                    angle = a;
+            }
+            float half = distance > 0 && angle > 0 && angle < 180 ? tanf(angle * Pi / 360) * distance : 0;
             if (half > result)
                 result = half;
         }
@@ -622,7 +802,9 @@ int Install() {
         LetEffectsShadowFar();
     else
         ++failed;
-    if (Same(ShadowDisposeAddress, ShadowDisposeBytes, 16) && Same(ShadowCreateAddress, ShadowCreateBytes, 16) &&
+    if (Same(ShadowCreateAddress, ShadowCreateBytes, 16) &&
+        Hook(ShadowDisposeAddress, ShadowDisposeBytes, shadowDispose, reinterpret_cast<void*>(&ShadowDisposeHook),
+             true) &&
         RaiseShadowMaps()) {
         if (!shadowsHigh)
             SetEffectsFar(*static_cast<char**>(At(ShadowLayerAddress)), false);

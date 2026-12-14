@@ -84,8 +84,11 @@ inline void Multiply(const float* a, const float* b, float* result) {
 inline bool Inverse(const float* matrix, float* inverse) {
     double a[4][8]{};
     for (unsigned row = 0; row < 4; ++row) {
-        for (unsigned col = 0; col < 4; ++col)
+        for (unsigned col = 0; col < 4; ++col) {
+            if (!std::isfinite(matrix[row * 4 + col]))
+                return false;
             a[row][col] = matrix[row * 4 + col];
+        }
         a[row][row + 4] = 1;
     }
     for (unsigned col = 0; col < 4; ++col) {
@@ -93,7 +96,7 @@ inline bool Inverse(const float* matrix, float* inverse) {
         for (unsigned row = col + 1; row < 4; ++row)
             if (std::fabs(a[row][col]) > std::fabs(a[pivot][col]))
                 pivot = row;
-        if (std::fabs(a[pivot][col]) < 1.0e-12)
+        if (!(std::fabs(a[pivot][col]) >= 1.0e-12))
             return false;
         for (unsigned k = 0; k < 8; ++k) {
             double swap = a[col][k];
@@ -117,22 +120,73 @@ inline bool Inverse(const float* matrix, float* inverse) {
     return true;
 }
 
-inline bool ClipPlane(const float* viewProjection, const float* plane, float* clip) {
-    float inverse[16];
-    if (!Inverse(viewProjection, inverse))
-        return false;
+inline bool ClipPlaneFromInverse(const float viewProjectionInverse[16], const float plane[4], float clip[4]) {
     float largest = 0;
     for (unsigned row = 0; row < 4; ++row) {
         clip[row] = 0;
         for (unsigned col = 0; col < 4; ++col)
-            clip[row] += inverse[row * 4 + col] * plane[col];
-        if (std::fabs(clip[row]) > largest)
-            largest = std::fabs(clip[row]);
+            clip[row] += viewProjectionInverse[row * 4 + col] * plane[col];
+        float magnitude = std::fabs(clip[row]);
+        if (!std::isfinite(magnitude))
+            return false;
+        if (magnitude > largest)
+            largest = magnitude;
     }
     if (!std::isfinite(largest) || largest < 1.0e-12f)
         return false;
     for (unsigned i = 0; i < 4; ++i)
         clip[i] /= largest;
+    return true;
+}
+
+inline bool ClipPlane(const float* viewProjection, const float* plane, float* clip) {
+    float inverse[16];
+    if (!Inverse(viewProjection, inverse))
+        return false;
+    return ClipPlaneFromInverse(inverse, plane, clip);
+}
+
+inline bool ChunkPlane(const float centerDir[3], float u0, float v0, float u1, float v1, float radius,
+                       float outPlane[4]) {
+    if (!std::isfinite(radius) || !(radius > 1.0f))
+        return false;
+    if (!std::isfinite(u0) || !std::isfinite(v0) || !std::isfinite(u1) || !std::isfinite(v1))
+        return false;
+    if (u0 < 0.0f || u1 > 1.0f || !(u0 < u1) || v0 < 0.0f || v1 > 1.0f || !(v0 < v1))
+        return false;
+    if (!std::isfinite(centerDir[0]) || !std::isfinite(centerDir[1]) || !std::isfinite(centerDir[2]))
+        return false;
+    float len2 = Dot(centerDir, centerDir);
+    if (!std::isfinite(len2))
+        return false;
+    float len = std::sqrt(len2);
+    if (!std::isfinite(len) || !(len > 0.5f))
+        return false;
+    float am = u0 + u1 - 1.0f;
+    float bm = v0 + v1 - 1.0f;
+    float centerLen = std::sqrt(am * am + bm * bm + 1.0f);
+    float cx = am / centerLen;
+    float cy = bm / centerLen;
+    float cz = 1.0f / centerLen;
+    float minCos = 1.0f;
+    const float us[2] = {u0, u1};
+    const float vs[2] = {v0, v1};
+    for (float u : us) {
+        float a = 2.0f * u - 1.0f;
+        for (float v : vs) {
+            float b = 2.0f * v - 1.0f;
+            float cornerLen = std::sqrt(a * a + b * b + 1.0f);
+            float cosine = (a * cx + b * cy + cz) / cornerLen;
+            if (cosine < minCos)
+                minCos = cosine;
+        }
+    }
+    if (!std::isfinite(minCos) || !(minCos > 0.1f))
+        return false;
+    outPlane[0] = centerDir[0] / len;
+    outPlane[1] = centerDir[1] / len;
+    outPlane[2] = centerDir[2] / len;
+    outPlane[3] = -radius * minCos;
     return true;
 }
 }
