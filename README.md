@@ -5,8 +5,8 @@ A *Spore* mod that turns off the game's level of detail (LOD): models, their mat
 drawn in full detail at any distance instead of switching to simpler versions or disappearing as the camera moves
 away.
 
-Current version: **1.1.2**. Download `TruelyNoLOD.sporemod` from the
-[Truely!NO-LOD 1.1.2](../../releases/tag/v1.1.2) release.
+Current version: **1.1.4**. Download `TruelyNoLOD.sporemod` from the
+[Truely!NO-LOD 1.1.4](../../releases/tag/v1.1.4) release.
 
 This is the `main` branch: the level of detail only, with no options of its own. Truely!NO-LOD:Enchanted, the same mod
 with real reflections in the water of planets and a *Water reflections* row in the graphics options, is on the
@@ -49,12 +49,14 @@ Spore lowers detail with distance in several separate places. Truely!NO-LOD chan
 - **Shadows.** With the High shadow option, which turns on the game's two nested shadow cascades, the game still
   lowers their detail with distance: close up it narrows the area they cover, so shadows are cut off at its edges;
   far away it drops the detail of the inner cascade and, below a threshold, the outer cascade altogether; and plants
-  and rocks placed by effects cast into the outer cascade only when they are marked for it. Truely!NO-LOD gives both
-  cascades the widest area and the most detail the game uses at any camera distance, makes the shadow map
-  2048x2048 (the basis map keeps the game's size: with any other size the editors' Paint mode shows the creation
-  black), lets every effect cast into both, and keeps the depth the shadow camera covers on the point the camera
-  looks at and as deep as the area is wide, so large objects keep their whole shadows. Larger maps are kept. Medium
-  keeps the game's own shadows, for a lighter load, and Low turns them off as before.
+  and rocks placed by effects cast into the outer cascade only when they are marked for it. Truely!NO-LOD scales the
+  shadow view angle moderately (`1.75x` the game's curve, capped at its orbit maximum), holds the inner cascade at the
+  highest whole zoom (`8`) and full strength at any camera distance, raises both the shadow map and the shadow basis
+  map to 2048x2048 (retiring old shadow pages in `RenderTargetManager` so editor Paint mode and other render targets
+  stay clean), and lets every effect cast into both cascades. Both shadow cameras stay centred on the point you look at
+  as you rotate the view. As you pan, the centre moves in whole shadow map texels for both cascades to reduce shimmer
+  on the land and on models. Larger maps are kept. Medium keeps the game's own shadows, and Low turns them off as
+  before.
 
 Models are still culled when they are outside the view.
 
@@ -131,13 +133,16 @@ The mod is a 32-bit DLL loaded by the ModAPI Launcher. After the game has starte
 - detours the terrain distribute grid's update to keep its level distances reaching across the ground from height;
 - detours the terrain sphere's setup to raise the planet quality settings in the game's application properties
   first;
-- raises the shadow map size (not the basis map's) in the application properties and has the shadow world make
-  its maps again, as it does when its settings change; and
-- detours the curve evaluator so that the shadow world's update reads the widest shadow view, the largest cascade
-  zoom and the strength the game has close up at any camera distance, and keeps casters at least as deep as the
-  widest view's half width; makes the shadow world's effects registration flag effects for both cascades alike; and
-  sets the factor that keeps the shadow camera's depth range on the point the camera looks
-  at, which the game leaves at 0.
+- raises both `ShadowMapSize` and `ShadowBasisMapSize` to 2048 in the application properties, hooks shadow map disposal
+  to retire old `RenderTargetManager` pages so editor paint targets cannot alias onto them, and has the shadow world
+  make its maps again, as it does when its settings change; and
+- detours the curve evaluator so that the shadow world's update scales the shadow view angle by `1.75x` up to the
+  orbit maximum, keeps an integer cascade zoom (whole `zoom = 8`, `>= 2`) and the strength the game has close up at any
+  camera distance, and keeps casters at least as deep as the widest view's half width from the very first frame. During
+  a High quality parallel shadow update, it temporarily removes the forward camera offset and snaps the focus in the
+  light's image plane to whole outer cascade texels (falling back cleanly when the light is nearly vertical at the
+  poles), so both the outer and inner cascades stay aligned to integer texels before the game builds them. It restores
+  the original focus, offset and lead factor after the update.
 
 The addresses and original bytes are in [`src/core/Hooks.hpp`](src/core/Hooks.hpp). The addresses are the game's at
 the base it was built for, 0x400000; where Windows loads the game at another base (ASLR), the mod moves every address
