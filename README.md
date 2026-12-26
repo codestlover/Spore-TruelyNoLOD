@@ -11,8 +11,8 @@ A *Spore* mod that turns off the game's level of detail (LOD): models, their mat
 drawn in full detail at any distance instead of switching to simpler versions or disappearing as the camera moves
 away.
 
-Current version: **1.0.4**. Download `TruelyNoLOD-Enchanted.sporemod` from the
-[Truely!NO-LOD:Enchanted 1.0.4](../../releases/tag/enchanted-v1.0.4) release.
+Current version: **1.0.5**. Download `TruelyNoLOD-Enchanted.sporemod` from the
+[Truely!NO-LOD:Enchanted 1.0.5](../../releases/tag/enchanted-v1.0.5) release.
 
 ## What it changes
 
@@ -113,11 +113,23 @@ of it away at once.
 To remove the mod, use **Spore ModAPI Easy Uninstaller → Truely!NO-LOD:Enchanted**. The mod stores nothing in saves, so removing it
 simply brings the normal level of detail back; its water reflections setting stays in `%APPDATA%\TruelyNoLOD`.
 
-Truely!NO-LOD supports *Spore Galactic Adventures* with the March 2017 patch (`SporeApp_ModAPIFix.exe`, the version the
-ModAPI Launcher Kit runs, and the `SporeApp.exe` of the Steam copy, the same game build). It works on Windows as well
-as under Wine: Windows usually loads the game at another address than the one it was built for (ASLR), on Steam, EA
-app and GOG copies alike, and since Truely!NO-LOD:Enchanted 1.0.2 the mod follows it there. On any other game build
-it does not change anything and shows a message instead; the game then runs with its normal level of detail.
+Truely!NO-LOD:Enchanted supports version 3.1.0.29 (October 2024) of *Spore Galactic Adventures*, whichever store it
+comes from:
+
+- **GOG**: the `SporeApp.exe` of the current GOG download. It is the same file as the `SporeApp_ModAPIFix.exe` below
+  (SHA-256 `dc04aee5a3debc3f1ad4c1a937460e99a29b9bd3bc285008be83615dd5e59a37`), so everything checked with one holds
+  for the other.
+- **EA app and Origin**: `SporeApp_ModAPIFix.exe`, which the ModAPI Launcher Kit runs in place of the game's own
+  executable.
+- **Steam**: `SporeApp.exe`, the same game build with a section of Steam's protection on top.
+
+The older version 3.1.0.22 (March 2017) from GOG or Steam is not supported: update the game first. Neither is the disc
+version. **Spore ModAPI Easy Uninstaller** shows the version of your copy in its bottom left corner.
+
+It works on Windows as well as under Wine: Windows usually loads the game at another address than the one it was built
+for (ASLR), on GOG, Steam and EA app copies alike, and since Truely!NO-LOD:Enchanted 1.0.2 the mod follows it there.
+On any other game build it does not change anything and shows a message instead; the game then runs with its normal
+level of detail.
 
 ## Other mods
 
@@ -249,9 +261,10 @@ Releases are checked with tests that are not part of this repository:
   pixel of the water with a ray traced reference and checks the Fresnel blend at six viewing angles, and one draws
   water with all the compiled water shaders and checks that the reflection reaches them and that at strength 0 the
   picture is the original one; and
-- a relocation check that maps `SporeApp_ModAPIFix.exe` and Steam's `SporeApp.exe` (its code decrypted) at 0x400000
-  and at moved bases, with the executable's relocations applied as Windows applies them, and reads every piece of
-  code the mod checks, the water reflections' and the options row's included, with the DLL's own reading code.
+- a relocation check that maps `SporeApp_ModAPIFix.exe`, which is also GOG's `SporeApp.exe`, and Steam's
+  `SporeApp.exe` (its code decrypted) at 0x400000 and at moved bases, with the executable's relocations applied as
+  Windows applies them, and reads every piece of code the mod checks, the water reflections' and the options row's
+  included, with the DLL's own reading code.
 
 The emulator suite also checks that every game function the mirror pass calls pops the arguments the mod passes, and
 runs the pass and the water draw against a recording Direct3D device.
