@@ -43,6 +43,15 @@ struct Raster {
 
 static_assert(sizeof(Raster) == 0x20);
 
+struct Layer {
+    IDirect3DTexture9* color;
+    IDirect3DTexture9* depth;
+    IDirect3DSurface9* depthSurface;
+    Raster colorRaster, depthRaster;
+    float clip[16], depthParameters[4];
+    bool drawn;
+};
+
 struct PixelRecord {
     unsigned char signature[32];
     IDirect3DPixelShader9* shader;
@@ -106,14 +115,16 @@ constexpr size_t ModelLayerHorizon = 0x2b0;
 constexpr int ModelPassFlags = 0x7b00;
 constexpr unsigned MaxModelLayers = 8;
 constexpr unsigned MaxWidth = 1280;
-constexpr float WindowScale = 1.2f, RippleAmount = 0.12f;
+constexpr float MirrorGrowth = 1.5f, LandGrowth = 1.35f, RippleAmount = 0.12f;
 // Minimum sky reflectance looking straight down: keeps subtle sky sheen without washing out the water.
 constexpr float SkyFloor = 0.045f;
 // Preserve vivid contrast against the saturated refraction and atmosphere in planet views.
 constexpr float SceneReflectance = 0.75f;
 constexpr float MaxAltitude = 1.2f, FadeAltitude = 0.8f;
 constexpr unsigned long long IdleFrames = 30;
-constexpr unsigned MaxShaders = 8, ParameterRegister = 28, ClipRegister = 50, ClipRegisters = 10;
+constexpr unsigned MaxShaders = 8, ParameterRegister = 28, ClipRegister = 50, ClipRegisters = 22,
+                   SamplerCount = 4;
+constexpr DWORD Samplers[SamplerCount] = {6, 9, 12, 13};
 constexpr D3DSAMPLERSTATETYPE SamplerStates[6] = {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
                                                   D3DSAMP_ADDRESSU,  D3DSAMP_ADDRESSV,  D3DSAMP_SRGBTEXTURE};
 constexpr DWORD ColorSamplerValues[6] = {D3DTEXF_LINEAR,    D3DTEXF_LINEAR,    D3DTEXF_NONE,
@@ -125,10 +136,8 @@ struct WaterPassState {
     bool bound = false;
     IDirect3DPixelShader9* savedShader = nullptr;
     IDirect3DPixelShader9* reflectedShader = nullptr;
-    IDirect3DBaseTexture9* oldColor = nullptr;
-    IDirect3DBaseTexture9* oldDepth = nullptr;
-    DWORD colorStates[6]{};
-    DWORD depthStates[6]{};
+    IDirect3DBaseTexture9* oldTextures[SamplerCount]{};
+    DWORD oldStates[SamplerCount][6]{};
     float oldParameters[4]{};
     float oldClip[4 * ClipRegisters]{};
 };
@@ -136,29 +145,29 @@ struct WaterPassState {
 uintptr_t base;
 IDirect3DDevice9* device;
 void** deviceVtable;
-bool installed, failed, shuttingDown, capturing, ready, prepared;
+bool installed, failed, shuttingDown, capturing, ready, prepared, shadersReadLand;
 unsigned waterDepth, shaderCount;
 WaterShader shaders[MaxShaders]{};
 WaterPassState waterPass{};
-unsigned long long frame, lastWaterFrame, captureDraws;
+unsigned long long frame, lastWaterFrame;
 void* lastTerrain;
 float strength;
 
 alignas(16) unsigned char viewerStorage[0x174];
 char* viewer;
-IDirect3DTexture9* colorTexture;
-IDirect3DTexture9* depthTexture;
-IDirect3DSurface9* depthSurface;
+// The mirrored scene, and the land alone as the main camera sees it.
+Layer sceneLayer{}, landLayer{};
+Layer* activeLayer;
 IDirect3DIndexBuffer9* coastIndices;
 unsigned coastIndexCapacity;
-Raster colorRaster{}, depthRaster{};
 
 PlanarMath::Mirror mirror{};
-float mirrorClip[16]{}, mirrorInverse[16]{}, seenView[16]{}, seenProjection[16]{}, seenVpInverse[16]{},
-    seenWorldPlane[4]{}, clipPlane[4]{}, depthParameters[4]{};
-float mirrorRadius;
+PlanarMath::WaterPoints waterPoints{};
+float mirrorInverse[16]{}, seenView[16]{}, seenProjection[16]{}, seenVpInverse[16]{}, seenWorldPlane[4]{},
+    clipPlane[4]{}, landEye[4]{}, effectPlane[4]{};
+float mirrorRadius, landTop;
 char* activeQuad;
-bool clipValid, vpInverseValid, mirrorFrozen, terrainPass, activeLandDraw;
+bool clipValid, vpInverseValid, terrainPass, activeLandDraw;
 DWORD savedClipEnable;
 
 MirrorPassFn originalPass;
@@ -239,9 +248,11 @@ void LinkSeamlessWater() {
     if (!water) {
         return;
     }
-    if (water->contract != ReflectionContract) {
+    // Shaders of contract 2 read the mirrored scene alone, from the same registers.
+    if (water->contract < 2 || water->contract > ReflectionContract) {
         return;
     }
+    shadersReadLand = water->contract >= 3;
     for (unsigned i = 0; i < water->count; ++i)
         AddShader(water->shaders[i].shader, water->shaders[i].reflection, water->shaders[i].name);
 }
@@ -270,8 +281,10 @@ void AddGameShaders() {
             if (ok && size == s.originalSize && !memcmp(hash, s.originalHash, 32) &&
                 !memcmp(record->signature, s.signature, s.signatureSize))
                 match = &s;
-        if (match)
+        if (match) {
+            shadersReadLand = true;
             AddShader(record->shader, match->code, match->name);
+        }
     }
 }
 
@@ -282,6 +295,16 @@ bool PrepareShaders() {
         AddGameShaders();
     }
     return shaderCount != 0;
+}
+
+void ReleaseLayer(Layer& layer) {
+    if (layer.depthSurface)
+        layer.depthSurface->Release();
+    if (layer.depth)
+        layer.depth->Release();
+    if (layer.color)
+        layer.color->Release();
+    layer = {};
 }
 
 void ReleaseTargets() {
@@ -295,50 +318,45 @@ void ReleaseTargets() {
     }
     if (coastIndices)
         coastIndices->Release();
-    if (depthSurface)
-        depthSurface->Release();
-    if (depthTexture)
-        depthTexture->Release();
-    if (colorTexture)
-        colorTexture->Release();
     coastIndices = nullptr;
     coastIndexCapacity = 0;
-    depthSurface = nullptr;
-    depthTexture = nullptr;
-    colorTexture = nullptr;
-    colorRaster = {};
-    depthRaster = {};
+    ReleaseLayer(sceneLayer);
+    ReleaseLayer(landLayer);
+}
+
+bool CreateLayer(Layer& layer, unsigned short width, unsigned short height) {
+    if (FAILED(device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                     &layer.color, nullptr)) ||
+        FAILED(device->CreateTexture(width, height, 1, D3DUSAGE_DEPTHSTENCIL, DepthTextureFormat, D3DPOOL_DEFAULT,
+                                     &layer.depth, nullptr)) ||
+        FAILED(layer.depth->GetSurfaceLevel(0, &layer.depthSurface)))
+        return false;
+    layer.colorRaster.format = D3DFMT_A8R8G8B8;
+    layer.colorRaster.flags = 9;
+    layer.colorRaster.object = layer.color;
+    layer.depthRaster.format = D3DFMT_D24S8;
+    layer.depthRaster.flags = 2;
+    layer.depthRaster.object = layer.depthSurface;
+    Raster* rasters[] = {&layer.colorRaster, &layer.depthRaster};
+    for (Raster* raster : rasters) {
+        raster->width = width;
+        raster->height = height;
+        raster->depth = 32;
+        raster->levels = 1;
+    }
+    layer.depthParameters[2] = 1.0f / width;
+    layer.depthParameters[3] = 1.0f / height;
+    return true;
 }
 
 bool EnsureTargets(unsigned short width, unsigned short height) {
-    if (colorTexture && colorRaster.width == width && colorRaster.height == height)
+    if (sceneLayer.color && sceneLayer.colorRaster.width == width && sceneLayer.colorRaster.height == height)
         return true;
     ReleaseTargets();
-    if (FAILED(device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
-                                     &colorTexture, nullptr)) ||
-        FAILED(device->CreateTexture(width, height, 1, D3DUSAGE_DEPTHSTENCIL, DepthTextureFormat, D3DPOOL_DEFAULT,
-                                     &depthTexture, nullptr)) ||
-        FAILED(depthTexture->GetSurfaceLevel(0, &depthSurface))) {
-        ReleaseTargets();
-        return false;
-    }
-    colorRaster.format = D3DFMT_A8R8G8B8;
-    colorRaster.flags = 9;
-    colorRaster.object = colorTexture;
-    colorRaster.width = width;
-    colorRaster.height = height;
-    colorRaster.depth = 32;
-    colorRaster.levels = 1;
-    depthRaster.format = D3DFMT_D24S8;
-    depthRaster.flags = 2;
-    depthRaster.object = depthSurface;
-    depthRaster.width = width;
-    depthRaster.height = height;
-    depthRaster.depth = 32;
-    depthRaster.levels = 1;
-    depthParameters[2] = 1.0f / width;
-    depthParameters[3] = 1.0f / height;
-    return true;
+    if (CreateLayer(sceneLayer, width, height) && CreateLayer(landLayer, width, height))
+        return true;
+    ReleaseTargets();
+    return false;
 }
 
 bool EnsureViewer() {
@@ -371,6 +389,32 @@ bool WaterInView(char* terrain, char* mainViewer) {
 void ResetTerrainMaterialCache() {
     Global<int>(TerrainMaterialCacheId) = -1;
     Global<int>(TerrainMaterialCacheFace) = -1;
+}
+
+void BeginLayer(Layer& layer, const float* camera, const float window[2]) {
+    char* target = *reinterpret_cast<char**>(viewer + ViewerCamera);
+    auto** rasters = reinterpret_cast<Raster**>(target + CameraRasters);
+    rasters[0] = &layer.colorRaster;
+    rasters[1] = rasters[2] = rasters[3] = nullptr;
+    *reinterpret_cast<Raster**>(target + CameraDepth) = &layer.depthRaster;
+    const int rectangle[4] = {0, 0, layer.colorRaster.width, layer.colorRaster.height};
+    reinterpret_cast<void(__thiscall*)(void*, const int*)>(At(ViewerSetViewport))(viewer, rectangle);
+    reinterpret_cast<void(__thiscall*)(void*, float, float)>(At(ViewerSetWindow))(viewer, window[0], window[1]);
+    reinterpret_cast<void(__thiscall*)(void*, const float*)>(At(ViewerSetTransform))(viewer, camera);
+    memset(viewer + ViewerBackground, 0, 16);
+    reinterpret_cast<bool(__thiscall*)(void*, int)>(At(ViewerClear))(viewer, 7);
+    activeLayer = &layer;
+    layer.drawn = false;
+    clipValid = false;
+    vpInverseValid = false;
+}
+
+void DrawTerrain(void* manager, SubRenderFn draw, void* stats, void** viewers) {
+    ResetTerrainMaterialCache();
+    terrainPass = true;
+    draw(manager, stats, TerrainLayer, TerrainLayer, viewers, false, TerrainFlags);
+    terrainPass = false;
+    ResetTerrainMaterialCache();
 }
 
 void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* stats) {
@@ -414,39 +458,34 @@ void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* sta
     memcpy(savedState, terrain + TerrainState, TerrainStateSize);
 
     reinterpret_cast<bool(__thiscall*)(void*, void*, bool, bool)>(At(ViewerCopy))(viewer, mainViewer, true, true);
-    char* camera = *reinterpret_cast<char**>(viewer + ViewerCamera);
-    auto** rasters = reinterpret_cast<Raster**>(camera + CameraRasters);
-    rasters[0] = &colorRaster;
-    rasters[1] = rasters[2] = rasters[3] = nullptr;
-    *reinterpret_cast<Raster**>(camera + CameraDepth) = &depthRaster;
-    const int rectangle[4] = {0, 0, width, height};
-    reinterpret_cast<void(__thiscall*)(void*, const int*)>(At(ViewerSetViewport))(viewer, rectangle);
     const auto* window = reinterpret_cast<const float*>(mainCamera + CameraWindow);
-    reinterpret_cast<void(__thiscall*)(void*, float, float)>(At(ViewerSetWindow))(viewer, window[0] * WindowScale,
-                                                                                  window[1] * WindowScale);
-    reinterpret_cast<void(__thiscall*)(void*, const float*)>(At(ViewerSetTransform))(viewer, mirror.camera);
-    memset(viewer + ViewerBackground, 0, 16);
-    reinterpret_cast<bool(__thiscall*)(void*, int)>(At(ViewerClear))(viewer, 7);
+    float landCamera[16], mirrorCamera[16], landWindow[2], mirrorWindow[2];
+    PlanarMath::FindWaterPoints(source, window, radius, waterPoints);
+    PlanarMath::FitView(source, waterPoints, radius, window, LandGrowth, landCamera, landWindow);
+    PlanarMath::FitView(mirror.camera, waterPoints, radius, window, MirrorGrowth, mirrorCamera, mirrorWindow);
+    PlanarMath::EffectPlane(mirror, radius, effectPlane);
 
     device->GetRenderState(D3DRS_CLIPPLANEENABLE, &savedClipEnable);
     mirrorRadius = radius;
+    landTop = 0;
     activeQuad = nullptr;
     activeLandDraw = false;
-    clipValid = false;
-    vpInverseValid = false;
-    mirrorFrozen = false;
     capturing = true;
-    unsigned long long before = captureDraws;
     void* manager = Global<void*>(RenderManagerGlobal);
     auto draw = *reinterpret_cast<SubRenderFn*>(*static_cast<char**>(manager) + 0x40);
     void* viewers[4];
     for (unsigned i = 0; i < 4; ++i)
         viewers[i] = mainViewers[i] ? viewer : nullptr;
-    ResetTerrainMaterialCache();
-    terrainPass = true;
-    draw(manager, stats, TerrainLayer, TerrainLayer, viewers, false, TerrainFlags);
-    terrainPass = false;
-    ResetTerrainMaterialCache();
+    memcpy(landEye, source + 12, 3 * sizeof(float));
+    landEye[3] = 0;
+    if (shadersReadLand) {
+        BeginLayer(landLayer, landCamera, landWindow);
+        DrawTerrain(manager, draw, stats, viewers);
+        if (landLayer.drawn && landTop > radius)
+            landEye[3] = landTop + 1;
+    }
+    BeginLayer(sceneLayer, mirrorCamera, mirrorWindow);
+    DrawTerrain(manager, draw, stats, viewers);
     constexpr unsigned SceneCount = sizeof(SceneLayers) / sizeof(SceneLayers[0]);
     int passFlags[SceneCount]{};
     bool otherLayer[SceneCount]{}, skipLayer[SceneCount]{};
@@ -501,7 +540,8 @@ void RenderMirror(char* terrain, char* mainViewer, void** mainViewers, void* sta
     device->SetRenderState(D3DRS_CLIPPLANEENABLE, savedClipEnable);
     memcpy(terrain + TerrainFrustum, savedFrustum, TerrainFrustumSize);
     memcpy(terrain + TerrainState, savedState, TerrainStateSize);
-    ready = mirrorFrozen && captureDraws != before;
+    activeLayer = nullptr;
+    ready = sceneLayer.drawn;
 }
 
 void __fastcall ReflectionPass(void* terrain, void*, void** viewers, void* stats, int flags) {
@@ -517,30 +557,36 @@ void __fastcall ReflectionPass(void* terrain, void*, void** viewers, void* stats
     RenderMirror(static_cast<char*>(terrain), static_cast<char*>(viewers[0]), viewers, stats);
 }
 
+IDirect3DTexture9* LayerTexture(unsigned index) {
+    const Layer& layer = index < 2 ? sceneLayer : landLayer;
+    return index % 2 ? layer.depth : layer.color;
+}
+
 void BeginWaterPass(IDirect3DDevice9* self, const WaterShader& water) {
-    waterPass.oldColor = nullptr;
-    waterPass.oldDepth = nullptr;
-    self->GetTexture(6, &waterPass.oldColor);
-    self->GetTexture(9, &waterPass.oldDepth);
-    for (unsigned i = 0; i < 6; ++i) {
-        self->GetSamplerState(6, SamplerStates[i], &waterPass.colorStates[i]);
-        self->GetSamplerState(9, SamplerStates[i], &waterPass.depthStates[i]);
+    for (unsigned i = 0; i < SamplerCount; ++i) {
+        waterPass.oldTextures[i] = nullptr;
+        self->GetTexture(Samplers[i], &waterPass.oldTextures[i]);
+        for (unsigned k = 0; k < 6; ++k)
+            self->GetSamplerState(Samplers[i], SamplerStates[k], &waterPass.oldStates[i][k]);
     }
     self->GetPixelShaderConstantF(ParameterRegister, waterPass.oldParameters, 1);
     self->GetPixelShaderConstantF(ClipRegister, waterPass.oldClip, ClipRegisters);
     waterPass.savedShader = water.original;
     waterPass.reflectedShader = water.reflected;
-    for (unsigned i = 0; i < 6; ++i) {
-        self->SetSamplerState(6, SamplerStates[i], ColorSamplerValues[i]);
-        self->SetSamplerState(9, SamplerStates[i], DepthSamplerValues[i]);
+    for (unsigned i = 0; i < SamplerCount; ++i) {
+        for (unsigned k = 0; k < 6; ++k)
+            self->SetSamplerState(Samplers[i], SamplerStates[k], i % 2 ? DepthSamplerValues[k] : ColorSamplerValues[k]);
+        self->SetTexture(Samplers[i], LayerTexture(i));
     }
-    self->SetTexture(6, colorTexture);
-    self->SetTexture(9, depthTexture);
     const float parameters[4] = {strength, SkyFloor, RippleAmount, SceneReflectance};
     self->SetPixelShaderConstantF(ParameterRegister, parameters, 1);
-    self->SetPixelShaderConstantF(ClipRegister, mirrorClip, 4);
-    self->SetPixelShaderConstantF(ClipRegister + 4, depthParameters, 1);
+    self->SetPixelShaderConstantF(ClipRegister, sceneLayer.clip, 4);
+    self->SetPixelShaderConstantF(ClipRegister + 4, sceneLayer.depthParameters, 1);
+    self->SetPixelShaderConstantF(ClipRegister + 5, landLayer.depthParameters, 1);
     self->SetPixelShaderConstantF(ClipRegister + 6, mirrorInverse, 4);
+    self->SetPixelShaderConstantF(ClipRegister + 16, landLayer.clip, 4);
+    self->SetPixelShaderConstantF(ClipRegister + 20, landEye, 1);
+    self->SetPixelShaderConstantF(ClipRegister + 21, effectPlane, 1);
     self->SetPixelShader(water.reflected);
     waterPass.bound = true;
 }
@@ -559,33 +605,24 @@ void EndWaterPass(IDirect3DDevice9* self) {
         } else if (current) {
             current->Release();
         }
-        IDirect3DBaseTexture9* boundColor = nullptr;
-        bool restoreColor = true;
-        if (SUCCEEDED(self->GetTexture(6, &boundColor)))
-            restoreColor = boundColor == colorTexture;
-        if (boundColor)
-            boundColor->Release();
-        if (restoreColor)
-            self->SetTexture(6, waterPass.oldColor);
-        IDirect3DBaseTexture9* boundDepth = nullptr;
-        bool restoreDepth = true;
-        if (SUCCEEDED(self->GetTexture(9, &boundDepth)))
-            restoreDepth = boundDepth == depthTexture;
-        if (boundDepth)
-            boundDepth->Release();
-        if (restoreDepth)
-            self->SetTexture(9, waterPass.oldDepth);
-        for (unsigned i = 0; i < 6; ++i) {
-            self->SetSamplerState(6, SamplerStates[i], waterPass.colorStates[i]);
-            self->SetSamplerState(9, SamplerStates[i], waterPass.depthStates[i]);
+        for (unsigned i = 0; i < SamplerCount; ++i) {
+            IDirect3DBaseTexture9* bound = nullptr;
+            bool restore = true;
+            if (SUCCEEDED(self->GetTexture(Samplers[i], &bound)))
+                restore = bound == LayerTexture(i);
+            if (bound)
+                bound->Release();
+            if (restore)
+                self->SetTexture(Samplers[i], waterPass.oldTextures[i]);
+            for (unsigned k = 0; k < 6; ++k)
+                self->SetSamplerState(Samplers[i], SamplerStates[k], waterPass.oldStates[i][k]);
         }
         self->SetPixelShaderConstantF(ParameterRegister, waterPass.oldParameters, 1);
         self->SetPixelShaderConstantF(ClipRegister, waterPass.oldClip, ClipRegisters);
     }
-    if (waterPass.oldColor)
-        waterPass.oldColor->Release();
-    if (waterPass.oldDepth)
-        waterPass.oldDepth->Release();
+    for (IDirect3DBaseTexture9* texture : waterPass.oldTextures)
+        if (texture)
+            texture->Release();
     waterPass = {};
 }
 
@@ -616,6 +653,9 @@ int __fastcall QuadDrawLand(void* quad, void*, void* quadViewer, void* stats, in
     bool prevLand = activeLandDraw;
     activeQuad = static_cast<char*>(quad);
     activeLandDraw = true;
+    float low, high;
+    if (activeLayer == &landLayer && QuadBoundsValid(activeQuad, low, high) && high > landTop)
+        landTop = high;
     int result = originalQuadDrawLand(quad, quadViewer, stats, flags);
     activeQuad = prevQuad;
     activeLandDraw = prevLand;
@@ -724,7 +764,6 @@ CoastFilterResult PrepareCoastIndices(IDirect3DDevice9* self, D3DPRIMITIVETYPE t
 }
 
 void PrepareCaptureDraw(IDirect3DDevice9* self) {
-    ++captureDraws;
     float view[16], projection[16];
     if (FAILED(self->GetTransform(D3DTS_VIEW, reinterpret_cast<D3DMATRIX*>(view))) ||
         FAILED(self->GetTransform(D3DTS_PROJECTION, reinterpret_cast<D3DMATRIX*>(projection)))) {
@@ -737,12 +776,13 @@ void PrepareCaptureDraw(IDirect3DDevice9* self) {
         float current[16];
         PlanarMath::Multiply(view, projection, current);
         vpInverseValid = PlanarMath::Inverse(current, seenVpInverse);
-        if (!mirrorFrozen && vpInverseValid) {
-            memcpy(mirrorClip, current, sizeof(current));
-            memcpy(mirrorInverse, seenVpInverse, sizeof(seenVpInverse));
-            depthParameters[0] = projection[10];
-            depthParameters[1] = projection[14];
-            mirrorFrozen = true;
+        if (activeLayer && !activeLayer->drawn && vpInverseValid) {
+            memcpy(activeLayer->clip, current, sizeof(current));
+            activeLayer->depthParameters[0] = projection[10];
+            activeLayer->depthParameters[1] = projection[14];
+            activeLayer->drawn = true;
+            if (activeLayer == &sceneLayer)
+                memcpy(mirrorInverse, seenVpInverse, sizeof(seenVpInverse));
         }
         clipValid = false;
     }
@@ -846,8 +886,8 @@ HRESULT WINAPI Draw(IDirect3DDevice9* self, D3DPRIMITIVETYPE type, INT baseVerte
 HRESULT WINAPI Reset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* parameters) {
     if (self == device) {
         if (waterPass.bound) {
-            self->SetTexture(6, nullptr);
-            self->SetTexture(9, nullptr);
+            for (DWORD sampler : Samplers)
+                self->SetTexture(sampler, nullptr);
             EndWaterPass(nullptr);
         }
         if (coastIndices) {

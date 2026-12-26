@@ -72,6 +72,133 @@ inline bool MirrorCamera(const float* camera, float radius, Mirror& out) {
     return true;
 }
 
+inline void EffectPlane(const Mirror& mirror, float radius, float plane[4]) {
+    const float* axis = mirror.camera + 4;
+    const float* eye = mirror.camera + 12;
+    float along = Dot(eye, axis), inside = along * along + radius * radius - Dot(eye, eye);
+    float water = std::sqrt(inside > 0 ? inside : 0) - along;
+    for (unsigned i = 0; i < 3; ++i)
+        plane[i] = axis[i];
+    plane[3] = along + water * 1.25f;
+}
+
+struct WaterPoints {
+    static constexpr unsigned Columns = 9, Rows = 10, Count = Columns * Rows;
+    float surface[Count][3], ray[Count][3];
+    unsigned count;
+};
+
+inline void FindWaterPoints(const float* camera, const float window[2], float radius, WaterPoints& out) {
+    out.count = 0;
+    const float* eye = camera + 12;
+    const float c = Dot(eye, eye) - radius * radius;
+    float direction[3];
+    auto meet = [&](float x, float y) {
+        for (unsigned i = 0; i < 3; ++i)
+            direction[i] = camera[4 + i] + camera[i] * x * window[0] + camera[8 + i] * y * window[1];
+        float length = std::sqrt(Dot(direction, direction));
+        for (float& value : direction)
+            value /= length;
+        float b = Dot(eye, direction), discriminant = b * b - c;
+        return discriminant >= 0 && b < 0 ? -b - std::sqrt(discriminant) : -1.0f;
+    };
+    auto add = [&](float distance) {
+        float* point = out.surface[out.count];
+        float* ray = out.ray[out.count];
+        for (unsigned i = 0; i < 3; ++i)
+            point[i] = eye[i] + direction[i] * distance;
+        float along = Dot(direction, point) / (radius * radius);
+        for (unsigned i = 0; i < 3; ++i)
+            ray[i] = direction[i] - 2 * along * point[i];
+        ++out.count;
+    };
+    auto addEdge = [&](float x, float wet, float dry) {
+        for (unsigned i = 0; i < 12; ++i) {
+            float middle = (wet + dry) * 0.5f;
+            (meet(x, middle) > 0 ? wet : dry) = middle;
+        }
+        float distance = meet(x, wet);
+        if (distance > 0)
+            add(distance);
+    };
+    for (unsigned column = 0; column < WaterPoints::Columns; ++column) {
+        float x = 2.0f * column / (WaterPoints::Columns - 1) - 1, last = 0;
+        bool wet = false;
+        for (unsigned row = 0; row + 1 < WaterPoints::Rows; ++row) {
+            float y = 2.0f * row / (WaterPoints::Rows - 2) - 1, distance = meet(x, y);
+            bool now = distance > 0;
+            if (row && now != wet)
+                addEdge(x, now ? y : last, now ? last : y);
+            if (now)
+                add(meet(x, y));
+            wet = now;
+            last = y;
+        }
+    }
+}
+
+inline void FitView(const float* camera, const WaterPoints& points, float radius, const float least[2], float growth,
+                    float* fitted, float window[2]) {
+    constexpr float Reach[] = {0, 0.12f, 0.5f}, Border = 0.9f, HalfPi = 1.5707963f;
+    const float* eye = camera + 12;
+    float offset[3];
+    auto place = [&](unsigned i, float reach) {
+        for (unsigned k = 0; k < 3; ++k)
+            offset[k] = points.surface[i][k] + points.ray[i][k] * reach * radius - eye[k];
+    };
+    const float span = 2 * std::atan(least[1] * growth * Border);
+    float low = 0, high = 0;
+    bool started = false;
+    for (float reach : Reach) {
+        float bottom = low, top = high;
+        for (unsigned i = 0; i < points.count; ++i) {
+            place(i, reach);
+            float angle = std::atan2(Dot(offset, camera + 8), Dot(offset, camera + 4));
+            if (angle < -HalfPi)
+                angle += 4 * HalfPi;
+            if (!started)
+                bottom = top = angle;
+            started = true;
+            bottom = angle < bottom ? angle : bottom;
+            top = angle > top ? angle : top;
+        }
+        if (reach == 0) {
+            // Water too wide for the window keeps its near side, as far down as a view of 1.2 times the screen.
+            low = -std::atan(least[1] * 1.2f);
+            low = low > top - span ? top - span : low;
+            low = low < bottom ? bottom : low;
+            high = low + span < top ? low + span : top;
+            continue;
+        }
+        float room = span - (high - low), wanted = (low - bottom) + (top - high);
+        float share = wanted > room ? room / wanted : 1;
+        low -= (low - bottom) * share;
+        high += (top - high) * share;
+    }
+    const float turn = (low + high) * 0.5f, c = std::cos(turn), s = std::sin(turn);
+    for (unsigned i = 0; i < 16; ++i)
+        fitted[i] = camera[i];
+    for (unsigned i = 0; i < 3; ++i) {
+        fitted[4 + i] = camera[4 + i] * c + camera[8 + i] * s;
+        fitted[8 + i] = camera[8 + i] * c - camera[4 + i] * s;
+    }
+    window[1] = std::tan((high - low) * 0.5f) / Border;
+    window[0] = 0;
+    for (float reach : Reach)
+        for (unsigned i = 0; i < points.count; ++i) {
+            place(i, reach);
+            float depth = Dot(offset, fitted + 4);
+            if (depth <= 0 || std::fabs(Dot(offset, fitted + 8)) > depth * window[1])
+                continue;
+            float side = std::fabs(Dot(offset, fitted)) / (depth * Border);
+            window[0] = side > window[0] ? side : window[0];
+        }
+    for (unsigned i = 0; i < 2; ++i) {
+        window[i] = window[i] < least[i] * growth ? window[i] : least[i] * growth;
+        window[i] = window[i] > least[i] ? window[i] : least[i];
+    }
+}
+
 inline void Multiply(const float* a, const float* b, float* result) {
     for (unsigned row = 0; row < 4; ++row)
         for (unsigned col = 0; col < 4; ++col) {

@@ -158,7 +158,9 @@ float reflStrength = saturate(ReflectionParameters.x);
 float3 waterBody = lerp(waterColor * shadow, waterColor, 0.85);
 waterBody = lerp(waterBody, refractColor.rgb, refractColor.a * 0.5f);
 float4 mirror = ComposeWaterReflection(waterBody, Sampler4, (float3x3)viewTransform, normal, eyeDir, bumpNormal,
-                                       terrainState.innerParms.w + terrainState.sphereParms.x);
+                                       terrainState.innerParms.w + terrainState.sphereParms.x, waterDepth,
+                                       MirrorMeshLift(vertexAbove, terrainState.vCamPos.xyz, terrainState.sphereParms.xy));
+waterAlpha2 = ReflectedWaterAlpha(waterAlpha2, mirror.a);
 specularColor.a *= 1 - mirror.a;
 specularColor.xyz = specularColor.rgb * specularColor.a * NDotLSat * specularAmp;
 float3 spec = lerp(specularColor.xyz * shadow, specularColor.xyz, 0.4);

@@ -2,7 +2,7 @@
 #pragma once
 #include <d3d9.h>
 
-constexpr unsigned ReflectionContract = 2;
+constexpr unsigned ReflectionContract = 3;
 
 struct SeamlessWaterShader {
     const char* name;

@@ -114,7 +114,9 @@ half4 specularColor         = texCUBE( Sampler4, viewDirReflected );
 float reflStrength = saturate(ReflectionParameters.x);
 float3 waterBody = lerp(waterColor, refractColor.rgb, refractColor.a * 0.5f);
 float4 mirror = ComposeWaterReflection(waterBody, Sampler4, (float3x3)viewTransform, normal, eyeDir, bumpNormal,
-                                       terrainState.innerParms.w + terrainState.sphereParms.x);
+                                       terrainState.innerParms.w + terrainState.sphereParms.x, waterDepth,
+                                       MirrorMeshLift(vertexAbove, terrainState.vCamPos.xyz, terrainState.sphereParms.xy));
+waterAlpha2 = ReflectedWaterAlpha(waterAlpha2, mirror.a);
 float4 scatterColor = texCUBE(Sampler4, viewDir);
 float3 reflectedFinal = lerp(mirror.rgb, scatterColor.rgb, fogStrength) + scatterColor.rgb * scatterColor.a * sunDrop;
 float3 vanillaFinal = lerp(waterColor, scatterColor.rgb, fogStrength) + scatterColor.rgb * scatterColor.a * sunDrop;

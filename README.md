@@ -11,8 +11,8 @@ A *Spore* mod that turns off the game's level of detail (LOD): models, their mat
 drawn in full detail at any distance instead of switching to simpler versions or disappearing as the camera moves
 away.
 
-Current version: **1.0.5**. Download `TruelyNoLOD-Enchanted.sporemod` from the
-[Truely!NO-LOD:Enchanted 1.0.5](../../releases/tag/enchanted-v1.0.5) release.
+Current version: **1.0.6**. Download `TruelyNoLOD-Enchanted.sporemod` from the
+[Truely!NO-LOD:Enchanted 1.0.6](../../releases/tag/enchanted-v1.0.6) release.
 
 ## What it changes
 
@@ -62,8 +62,11 @@ Spore lowers detail with distance in several separate places. Truely!NO-LOD chan
 - **Water reflections.** Spore's water only shines with the sky from the planet's atmosphere map, and the reflection
   pass the game has never reaches the water. With *High* in the *Water reflections* row of the graphics options, in
   every language Spore ships in, Truely!NO-LOD:Enchanted draws the terrain, plants, rocks, buildings, creatures,
-  vehicles and effects once more each frame through a camera mirrored in the water (up to 1280 px wide with a `1.2x`
-  camera window), into a picture and a depth map of its own. For each point of the water the shader follows the real
+  vehicles and effects once more each frame through a camera mirrored in the water (up to 1280 px wide), into a picture
+  and a depth map of its own. That camera stands inside the round planet and sees gentle and distant banks from
+  underneath, where the game draws nothing, so the terrain alone is also drawn from the main camera, and the banks in
+  the water come from there. Both cameras turn and widen to hold the water in view. For each point of the water the
+  shader follows the real
   reflected ray from the curved surface of the planet through that depth map (up to 96 steps with adaptive stepping in
   front of distant geometry and widened hit thickness across empty-sky or foreground-to-background depth jumps so tall
   foliage and airborne objects stay whole) until it meets something, so
@@ -100,7 +103,8 @@ over the whole planet instead of sprites or nothing in the distance, so planets 
 heaviest: the frame rate can drop noticeably
 there, in big cities and in the space stage, and entering a planet can take longer. Plant particles load the
 plant's full mesh instead of the reduced one, once per plant type. With *Water reflections* on *High*, every frame
-with water in view draws the scene a second time, plants included, so that view costs noticeably more; *Low* takes all
+with water in view draws the scene a second time, plants included, and the terrain once more on top of that, so that
+view costs noticeably more; *Low* takes all
 of it away at once.
 
 ## Installation
@@ -142,8 +146,10 @@ shows a message.
 [Seamless Water](https://github.com/codestlover/Spore-SeamlessWater) 1.1.0 or newer is linked to it directly. Seamless
 Water builds each of its water shaders a second time with the reflection in it, from the same source, and hands them
 over through the exported function `SeamlessWater_Link`, so a change to its water can never leave the reflections
-behind, and the two mods load in any order. Both sides check a contract number; with an older Seamless Water the water
-keeps its seamless look without reflections. Water shaders the mod does not know are left alone in the same way.
+behind, and the two mods load in any order. Both sides check a contract number. Seamless Water with contract 2 (1.1.0
+to 1.1.4) still reflects the mirrored scene, but without the gentle and distant banks. The other way round, a Seamless
+Water with contract 3 gets no reflections from an older Truely!NO-LOD:Enchanted. Water shaders the mod does not know
+are left alone in the same way.
 When using both mods, update both packages together. Seamless Water supplies its own compiled pixel shaders,
 including the reflection blend and the controls for sun glints and refraction.
 
@@ -175,9 +181,12 @@ The mod is a 32-bit DLL loaded by the ModAPI Launcher. After the game has starte
 - detours the terrain's pass for water reflection and refraction: after the game's own work there, when water is in
   view, it draws layer 8 (the terrain, without its water or seabed), the model worlds of layers 10, 12, 13 and 20,
   the creatures of layers 14 and 21 and the effects of layer 18 through the game's render manager with a camera of
-  its own (up to 1280 px wide, `1.2x` window scale), mirrored in the tangent plane of the water under the view, with
-  its depth in an INTZ texture, and puts the terrain's camera state back. Layer 13 unwraps the Space-stage planet world
-  forwarding layer to the planet's own model world (cities, vehicles, ships and rocks), and passes through directly
+  its own (up to 1280 px wide), mirrored in the tangent plane of the water under the view, with its depth in an INTZ
+  texture, and puts the terrain's camera state back. Before that it draws layer 8 alone from the main camera into a
+  second pair of textures, unless no water shader in use reads them. Each camera is turned about its right axis, and its
+  window sized between one and `1.5x` (mirror) or `1.35x` (land) of the screen's, to hold the water in view and the
+  start of its reflected rays; where the water is too wide for that, the near side stays in. Layer 13 unwraps the
+  Space-stage planet world forwarding layer to the planet's own model world (cities, vehicles, ships and rocks), and passes through directly
   when a model world is already registered on layer 13 in other stages. During that pass the model worlds see no planet
   horizon and no occluders, which would hide nearly every model from a camera inside the planet; the terrain material
   cache is reset before and after the terrain pass so stale material state never leaks into or out of the mirror,
@@ -188,13 +197,20 @@ The mod is a 32-bit DLL loaded by the ModAPI Launcher. After the game has starte
   else is clipped a little lower, so objects far out on the water keep their hulls;
 - while the terrain draws its water, a hook on Direct3D's indexed draw swaps the water pixel shader for the version
   with `src/shaders/WaterReflection.hlsli` in it on the first water chunk, binds the mirror picture and depth to
-  samplers 6 and 9 and the mirror camera to constants c28, c50 to c54 and c56 to c59 once for the whole water pass, reuses
-  that state across subsequent water chunks and puts the device state back when the water pass ends (or before any
-  non-water draw). The shader takes up to 96 steps, scaling its step up to 4 texels across empty space and adaptively up
-  to 2.25 texels in front of distant geometry before slowing to 1.5 texels near contact, widens the hit thickness on
+  samplers 6 and 9, the land's to samplers 12 and 13, and both cameras to constants c28, c50 to c59 and c66 to c71 once
+  for the whole water pass, reuses that state across subsequent water chunks and puts the device state back when the
+  water pass ends (or before any non-water draw). The shader first follows the ray through the land layer in up to 56 growing steps. A reflected ray
+  only meets land that faces the viewer, and no other land can hide that point from the main camera, so the first sample
+  behind the land is the bank. It then looks for anything nearer in the mirror picture in up to 96 steps, scaling its
+  step up to 4 texels across empty space and adaptively up to 2.25 texels in front of distant geometry before slowing to
+  1.5 texels near contact, with steps that grow by 2% each so that a ray can cross the whole picture. Where the mirror
+  shows the same bank, its colour is used, with the steam and smoke in front of it. The trace widens the hit thickness on
   empty-sky entry or depth jumps off foreground trunks onto farther foliage, and defers the above-water world-space
-  check until a sample falls inside the hit window. After a hit, it blends four masked colour-and-depth
-  taps so below-water pixels never bleed across silhouettes, filling uncovered areas with the sky. Reflections are
+  check until a sample falls inside the hit window. The depth check reconstructs the centre of the sampled pixel
+  and follows the water radius all the way to the shore. In shallow water the shader also checks one
+  neighbouring pixel along the projected surface normal and accepts only nearby geometry above water. At the
+  waterline it gives more weight to the valid samples in the four-tap filter and keeps the reflected part visible
+  as the water fades into the seabed. Dry land and sky-only water keep their original opacity. Reflections are
   composed after the water's cast shadow and second refraction blend and before atmospheric fog, using separate ripple
   scales for the sky and traced geometry. Sky Fresnel uses a quartic curve starting at 4.5% reflectance straight down,
   while scene geometry starts at 75% to keep silhouettes crisp in Spore's saturated water; the game's cube-map sun glint
@@ -257,10 +273,12 @@ Releases are checked with tests that are not part of this repository:
   before and after the change, together with the compiled hooks and the patch table from the released DLL;
 - a Wine test that installs the hooks and the code changes with the real Windows APIs and chains a hook with
   another mod's;
-- two Direct3D 9 tests under Wine and DXVK: one draws a scene on a sphere through the mirror camera and compares every
-  pixel of the water with a ray traced reference and checks the Fresnel blend at six viewing angles, and one draws
-  water with all the compiled water shaders and checks that the reflection reaches them and that at strength 0 the
-  picture is the original one; and
+- two Direct3D 9 tests under Wine and DXVK. The first compares a scene on a sphere with a ray traced reference and
+  checks the Fresnel blend at six viewing angles. It also checks the first four pixels next to sloping banks, with
+  ripples and with the compiled water shaders over a visible seabed, and twelve lakes with steep and gentle banks,
+  trees and steam, seen from 7 to 150 units up, against a reflection computed from the drawn mesh. The second checks
+  reflected colour and opacity on shallow water, rejection of submerged geometry and the original picture at zero
+  reflection strength; and
 - a relocation check that maps `SporeApp_ModAPIFix.exe`, which is also GOG's `SporeApp.exe`, and Steam's
   `SporeApp.exe` (its code decrypted) at 0x400000 and at moved bases, with the executable's relocations applied as
   Windows applies them, and reads every piece of code the mod checks, the water reflections' and the options row's
