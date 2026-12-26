@@ -5,8 +5,8 @@ A *Spore* mod that turns off the game's level of detail (LOD): models, their mat
 drawn in full detail at any distance instead of switching to simpler versions or disappearing as the camera moves
 away.
 
-Current version: **1.1.4**. Download `TruelyNoLOD.sporemod` from the
-[Truely!NO-LOD 1.1.4](../../releases/tag/v1.1.4) release.
+Current version: **1.1.5**. Download `TruelyNoLOD.sporemod` from the
+[Truely!NO-LOD 1.1.5](../../releases/tag/v1.1.5) release.
 
 This is the `main` branch: the level of detail only, with no options of its own. Truely!NO-LOD:Enchanted, the same mod
 with real reflections in the water of planets and a *Water reflections* row in the graphics options, is on the
@@ -96,11 +96,21 @@ To remove the mod, use **Spore ModAPI Easy Uninstaller → Truely!NO-LOD**. The 
 simply brings the normal level of detail back. Truely!NO-LOD 1.1.0 adds no options and writes no files; the
 `%APPDATA%\TruelyNoLOD` folder that 1.0.0 kept its water reflections setting in can be deleted.
 
-Truely!NO-LOD supports *Spore Galactic Adventures* with the March 2017 patch (`SporeApp_ModAPIFix.exe`, the version the
-ModAPI Launcher Kit runs, and the `SporeApp.exe` of the Steam copy, the same game build). It works on Windows as well
-as under Wine: Windows usually loads the game at another address than the one it was built for (ASLR), on Steam, EA
-app and GOG copies alike, and since 1.1.2 the mod follows it there. On any other game build it does not change
-anything and shows a message instead; the game then runs with its normal level of detail.
+Truely!NO-LOD supports version 3.1.0.29 (October 2024) of *Spore Galactic Adventures*, whichever store it comes from:
+
+- **GOG**: the `SporeApp.exe` of the current GOG download. It is the same file as the `SporeApp_ModAPIFix.exe` below
+  (SHA-256 `dc04aee5a3debc3f1ad4c1a937460e99a29b9bd3bc285008be83615dd5e59a37`), so everything checked with one holds
+  for the other.
+- **EA app and Origin**: `SporeApp_ModAPIFix.exe`, which the ModAPI Launcher Kit runs in place of the game's own
+  executable.
+- **Steam**: `SporeApp.exe`, the same game build with a section of Steam's protection on top.
+
+The older version 3.1.0.22 (March 2017) from GOG or Steam is not supported: update the game first. Neither is the disc
+version. **Spore ModAPI Easy Uninstaller** shows the version of your copy in its bottom left corner.
+
+It works on Windows as well as under Wine: Windows usually loads the game at another address than the one it was built
+for (ASLR), on GOG, Steam and EA app copies alike, and since 1.1.2 the mod follows it there. On any other game build
+it does not change anything and shows a message instead; the game then runs with its normal level of detail.
 
 ## Other mods
 
@@ -185,9 +195,9 @@ Releases are checked with tests that are not part of this repository:
   before and after the change, together with the compiled hooks and the patch table from the released DLL;
 - a Wine test that installs the hooks and the code changes with the real Windows APIs and chains a hook with
   another mod's; and
-- a relocation check that maps `SporeApp_ModAPIFix.exe` and Steam's `SporeApp.exe` (its code decrypted) at 0x400000
-  and at moved bases, with the executable's relocations applied as Windows applies them, and reads every piece of
-  code the mod checks with the DLL's own reading code.
+- a relocation check that maps `SporeApp_ModAPIFix.exe`, which is also GOG's `SporeApp.exe`, and Steam's
+  `SporeApp.exe` (its code decrypted) at 0x400000 and at moved bases, with the executable's relocations applied as
+  Windows applies them, and reads every piece of code the mod checks with the DLL's own reading code.
 
 These checks do not replace playing. The mod has been tried in-game, but not played through every stage.
 

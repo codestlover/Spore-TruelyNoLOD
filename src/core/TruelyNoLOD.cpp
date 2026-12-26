@@ -829,8 +829,8 @@ void Init() {
         return;
     const wchar_t* text =
         !host ? L"" TRUELY_NO_LOD_NAME " could not start: this version of Spore is not supported. The game keeps its "
-                L"normal level of detail.\n\n" TRUELY_NO_LOD_NAME " supports only Spore Galactic Adventures with the "
-                L"March 2017 patch (SporeApp_ModAPIFix.exe, or Steam's SporeApp.exe)."
+                L"normal level of detail.\n\n" TRUELY_NO_LOD_NAME " supports only version 3.1.0.29 (October 2024) of "
+                L"Spore Galactic Adventures, from GOG, Steam or the EA app. If your copy is older, update the game."
               : L"" TRUELY_NO_LOD_NAME " started only partly: another mod has already changed some of the same game "
                 L"code, which keeps its normal level of detail.";
     MessageBoxW(nullptr, text, ModNameWide, MB_OK | MB_ICONERROR);
